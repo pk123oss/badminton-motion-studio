@@ -1,0 +1,9 @@
+# Additional pose backends; install inside .venv-python.
+mediapipe==0.10.20
+opencv-contrib-python==4.10.0.84
+jax==0.4.38
+jaxlib==0.4.38
+ml_dtypes==0.5.4
+matplotlib==3.9.4
+rtmlib==0.0.16
+onnxruntime==1.20.1

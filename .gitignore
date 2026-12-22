@@ -1,0 +1,25 @@
+.venv*/
+.cache/
+.config/
+.wheels/
+__pycache__/
+*.pyc
+*.log
+
+# Local data & model weights (too large / private)
+data/
+models/
+Good-Badminton-main/
+*.pt
+*.onnx
+*.bin
+*.zip
+
+# ESP32 build artifacts
+ESP32/**/build*/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

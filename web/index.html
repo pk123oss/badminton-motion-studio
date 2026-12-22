@@ -1,0 +1,803 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#070b14">
+  <title>羽动 AI Studio Pro | 羽毛球采集 · 训练 · 推理一体化平台</title>
+  <link rel="stylesheet" href="/static/styles.css?v=20261215-vue1">
+  <script>
+    (function(){
+      if (localStorage.getItem('studio.theme') === 'dark') {
+        document.documentElement.setAttribute('data-theme', 'dark');
+      }
+    })();
+  </script>
+</head>
+<body>
+<div id="app" v-cloak class="studio-root">
+  <!-- ================= TOP COMMAND BAR (54px) ================= -->
+  <header class="topbar">
+    <div class="brand-cluster">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M5 19L10.5 13.5"/><path d="M10.5 13.5L19 5"/>
+          <path d="M9 12L14 4.5"/><path d="M12 15L19.5 10"/>
+          <circle cx="6.2" cy="17.8" r="2.6" fill="currentColor" stroke="none"/>
+          <path d="M3.5 11.5a9.5 9.5 0 0 1 9-8" stroke-opacity="0.55" stroke-dasharray="2.5 2.5"/>
+        </svg>
+      </span>
+      <div class="brand-meta">
+        <strong>羽动 <span class="brand-pro-tag">AI PRO</span></strong>
+        <small>采集 · 训练 · 推理一体化工作站</small>
+      </div>
+    </div>
+
+    <!-- Interactive 3-Stage AI Pipeline Stepper -->
+    <nav class="pipeline-stepper" aria-label="AI 研发流水线">
+      <button class="step-pill" :class="{ active: activeTab === 'collect' }" @click="activeTab = 'collect'" type="button">
+        <span class="step-num">01</span><span>数据采集</span><em>{{ dataset.total }} 样本</em>
+      </button>
+      <span class="step-sep">›</span>
+      <button class="step-pill" :class="{ active: activeTab === 'train' }" @click="activeTab = 'train'" type="button">
+        <span class="step-num">02</span><span>模型训练</span><em>{{ models.list.length }} 模型</em>
+      </button>
+      <span class="step-sep">›</span>
+      <button class="step-pill" :class="{ active: activeTab === 'infer' }" @click="activeTab = 'infer'" type="button">
+        <span class="step-num">03</span><span>推理检测</span><em>{{ models.activeModel ? '已部署' : '待部署' }}</em>
+      </button>
+      <span class="step-sep">|</span>
+      <button class="step-pill" :class="{ active: activeTab === 'assets' }" @click="activeTab = 'assets'" type="button">
+        <span>资产库</span><em>{{ dataset.total + archives.length }}</em>
+      </button>
+    </nav>
+
+    <!-- Global Hardware & Theme Controls -->
+    <div class="top-controls">
+      <button class="status-chip" type="button" @click="bleDrawerOpen = true" title="管理低功耗蓝牙 IMU 连接">
+        <span class="dot" :class="bleDotClass"></span>
+        <i data-lucide="bluetooth"></i>
+        <span>{{ bleTopLabel }}</span>
+      </button>
+      <div class="status-chip static" :title="'推理设备: ' + sys.device">
+        <span class="dot" :class="sys.online ? 'ok' : 'err'"></span>
+        <span>{{ sys.online ? sys.device : '离线' }}</span>
+        <span v-if="sys.gpuTemp != null">· {{ sys.gpuTemp }}°C</span>
+      </div>
+      <button class="icon-btn square" type="button" @click="toggleTheme" :title="theme === 'dark' ? '切换至明亮实验室主题' : '切换至深色球馆影院主题'">
+        <i :data-lucide="theme === 'dark' ? 'sun' : 'moon'"></i>
+      </button>
+      <button class="icon-btn" type="button" @click.stop="settingsOpen = !settingsOpen">
+        <i data-lucide="sliders-horizontal"></i>
+        <span>设置</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- ================= MAIN ALL-IN-ONE 100vh WORKSTATION ================= -->
+  <main class="studio-main">
+    <!-- LEFT PANE: Adaptive Stage Viewport + Always-Visible 3-Card Telemetry Dock -->
+    <section class="left-pane">
+      <!-- UPPER: Live Camera / Offline Video Stage Card -->
+      <div class="card stage-card">
+        <div class="stage-top-bar">
+          <div class="stage-left-controls">
+            <div class="segmented" role="group" aria-label="画面输入源">
+              <button type="button" :class="{ active: stageMode === 'camera' }" @click="stageMode = 'camera'">实时摄像头</button>
+              <button type="button" :class="{ active: stageMode === 'video' }" @click="stageMode = 'video'">离线视频分析</button>
+            </div>
+            <template v-if="stageMode === 'camera'">
+              <select class="sel" :value="cam.config.deviceId" @change="applyCamConfig({ deviceId: $event.target.value })" title="切换摄像头设备">
+                <option v-if="!cam.devices.length" value="">检测摄像头中…</option>
+                <option v-for="d in cam.devices" :key="d.deviceId" :value="d.deviceId">{{ d.label }}</option>
+              </select>
+              <button class="tool-sq" type="button" @click="refreshCameras" title="刷新摄像头"><i data-lucide="refresh-cw"></i></button>
+              <select class="sel sm" :value="cam.config.resolution" @change="applyCamConfig({ resolution: $event.target.value })" title="分辨率">
+                <option value="auto">自动</option>
+                <option value="480p">480p</option>
+                <option value="720p">720p HD</option>
+                <option value="1080p">1080p FHD</option>
+              </select>
+              <select class="sel sm" :value="cam.config.targetFps" @change="applyCamConfig({ targetFps: Number($event.target.value) })" title="目标帧率">
+                <option :value="30">30 FPS</option>
+                <option :value="60">60 FPS</option>
+              </select>
+            </template>
+            <template v-else>
+              <label class="file-pick-label">
+                <span>选择视频文件</span>
+                <input type="file" accept="video/*" @change="onOfflineFileInput">
+              </label>
+              <button class="btn-secondary btn-sm" type="button" :disabled="!offline.url" @click="stepOfflineFrame(-1)">◀ -1帧</button>
+              <button class="btn-secondary btn-sm" type="button" :disabled="!offline.url" @click="stepOfflineFrame(1)">+1帧 ▶</button>
+              <div class="segmented">
+                <button v-for="r in [0.25, 0.5, 1]" :key="r" type="button" :class="{ active: offline.playbackRate === r }" @click="setOfflineRate(r)">{{ r }}x</button>
+              </div>
+            </template>
+          </div>
+
+          <div class="stage-right-controls" v-if="stageMode === 'camera'">
+            <button class="chip-toggle" :class="{ active: cam.config.mirror }" @click="applyCamConfig({ mirror: !cam.config.mirror })" type="button">
+              <i data-lucide="flip-horizontal-2"></i><span>镜像</span>
+            </button>
+            <button class="chip-toggle" :class="{ active: cam.config.showSkeleton }" @click="applyCamConfig({ showSkeleton: !cam.config.showSkeleton })" type="button">
+              <i data-lucide="activity"></i><span>骨骼</span>
+            </button>
+            <button class="chip-toggle" :class="{ active: cam.config.showAngleHud }" @click="applyCamConfig({ showAngleHud: !cam.config.showAngleHud })" type="button">
+              <i data-lucide="compass"></i><span>角度HUD</span>
+            </button>
+            <button class="chip-toggle" :class="{ active: cam.config.smooth }" @click="applyCamConfig({ smooth: !cam.config.smooth })" type="button">
+              <i data-lucide="sparkles"></i><span>平滑</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- LIVE CAMERA VIEWPORT (kept mounted with v-show so stream never drops!) -->
+        <div
+          v-show="stageMode === 'camera'"
+          ref="stageWrapRef"
+          class="viewport-stage"
+          :class="{ active: cam.running }"
+        >
+          <div class="stage-reticle" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+          <video ref="videoRef" :class="{ mirrored: cam.config.mirror }" autoplay muted playsinline></video>
+          <canvas ref="overlayRef"></canvas>
+
+          <div class="stage-empty" v-if="!cam.running">
+            <div class="stage-hero-glyph">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M15 10l4.553-2.276A1 1 0 0 1 21 8.618v6.764a1 1 0 0 1-1.447.894L15 14"/>
+                <rect x="3" y="6" width="12" height="12" rx="2.5"/><circle cx="9" cy="12" r="2.2"/>
+              </svg>
+            </div>
+            <strong>开启实时摄像头 · 同屏驱动采集、训练与推理</strong>
+            <span>多摄像头热切换 · 左右分色生物力学骨骼 · 50Hz 蓝牙球拍遥测 · 本机零外传</span>
+            <div class="stage-pills">
+              <em>视觉引擎：{{ sys.modelAvailable ? activeBackendName : '未就绪' }}</em>
+              <em>算力：{{ sys.device }}</em>
+              <em>蓝牙：{{ ble.active ? ble.selected?.name : '待连接' }}</em>
+            </div>
+          </div>
+
+          <div class="hud-top-left">
+            <span class="hud-pill" :class="{ live: cam.running }">
+              {{ cam.running ? ('LIVE' + (cam.resText ? ' · ' + cam.resText : '')) : 'CAMERA OFFLINE' }}
+            </span>
+            <span v-if="cam.running && cam.transport !== 'idle'" class="hud-pill ws">
+              {{ cam.transport === 'ws' ? 'WS 二进制' : 'HTTP 二进制' }}
+              <template v-if="vision.latency != null"> · {{ vision.latency }}ms</template>
+            </span>
+          </div>
+
+          <div class="hud-top-right">
+            <span v-if="infer.ready && models.activeModel && cam.running" class="hud-action-badge">
+              <span>{{ infer.predictedName }}</span>
+              <small>{{ infer.confidence }}%</small>
+            </span>
+            <span v-if="cam.recording" class="hud-rec">REC {{ formatClock(cam.recSeconds) }}</span>
+            <button class="hud-fs-btn" type="button" @click="toggleFullscreen" title="全屏显示">
+              <i data-lucide="maximize-2"></i>
+            </button>
+          </div>
+        </div>
+
+        <!-- OFFLINE VIDEO ANALYSIS VIEWPORT -->
+        <div
+          v-show="stageMode === 'video'"
+          class="viewport-stage"
+          :class="{ active: Boolean(offline.url) }"
+          @dragover.prevent="offline.dragover = true"
+          @dragleave.prevent="offline.dragover = false"
+          @drop.prevent="onOfflineDrop"
+        >
+          <video
+            v-if="offline.url"
+            ref="offlineVideoRef"
+            :src="offline.url"
+            controls
+            playsinline
+            @play="clearOfflineOverlay"
+            @seeked="clearOfflineOverlay"
+          ></video>
+          <canvas ref="offlineOverlayRef"></canvas>
+          <div v-if="!offline.url" class="stage-empty">
+            <div class="stage-hero-glyph"><i data-lucide="film"></i></div>
+            <strong>拖拽本地羽毛球训练视频到此区域</strong>
+            <span>支持 MP4 / WebM / MOV，慢放定位击球瞬间并执行高精度 960px 骨骼与关节角分析</span>
+          </div>
+        </div>
+
+        <!-- STAGE FOOTER BAR -->
+        <div class="stage-footer" v-if="stageMode === 'camera'">
+          <div class="stage-actions">
+            <button class="btn-primary" type="button" :disabled="cam.running || cam.starting" @click="startCamera">
+              <i data-lucide="camera"></i><span>{{ cam.starting ? '启动中…' : '开启摄像头' }}</span>
+            </button>
+            <button class="btn-secondary" type="button" :disabled="!cam.running" @click="stopCamera">
+              <i data-lucide="square"></i><span>停止</span>
+            </button>
+            <button class="btn-secondary" type="button" :disabled="!cam.running" @click="takeSnapshot">
+              <i data-lucide="aperture"></i><span>截图</span>
+            </button>
+            <button class="btn-secondary" :class="{ recording: cam.recording }" type="button" :disabled="!cam.running" @click="toggleRecording">
+              <span v-if="cam.recording" class="rec-dot"></span>
+              <i v-else data-lucide="circle-dot"></i>
+              <span>{{ cam.recording ? '停止录制' : '录制 WebM' }}</span>
+            </button>
+            <button
+              class="btn-secondary"
+              :class="{ recording: collect.capturing }"
+              type="button"
+              :disabled="!cam.running && !ble.active"
+              @click="activeTab = 'collect'; toggleSampleCapture()"
+            >
+              <span v-if="collect.capturing" class="rec-dot"></span>
+              <span>{{ collect.capturing ? ('保存「' + collect.selectedLabelName + '」' + collect.elapsedSec + 's') : ('快捷采集：' + collect.selectedLabelName) }}</span>
+            </button>
+          </div>
+          <span class="stage-hint">{{ cam.running ? cam.spec : cam.hint }}</span>
+        </div>
+
+        <div class="offline-bar" v-else>
+          <div class="stage-actions">
+            <button class="btn-primary" type="button" :disabled="!offline.url || offline.analyzing" @click="analyzeOfflineFrame">
+              <i data-lucide="scan-line"></i><span>{{ offline.analyzing ? '推理中…' : '分析当前帧' }}</span>
+            </button>
+            <button class="btn-secondary" type="button" :disabled="!offline.currentSummary" @click="saveArchiveRecord(offline.currentSummary)">
+              <span>保存到资产库</span>
+            </button>
+          </div>
+          <span class="stage-hint">{{ offline.resultText }}</span>
+        </div>
+      </div>
+
+      <!-- LOWER: ALWAYS-VISIBLE 3-CARD LIVE TELEMETRY DOCK -->
+      <div class="bottom-dock">
+        <!-- Dock Card 1: Real-Time Oscilloscope -->
+        <div class="card dock-card">
+          <div class="dock-head">
+            <h3>实时遥测波形</h3>
+            <div class="segmented">
+              <button type="button" :class="{ active: dockChartTab === 'acc' }" @click="dockChartTab = 'acc'">加速度</button>
+              <button type="button" :class="{ active: dockChartTab === 'gyro' }" @click="dockChartTab = 'gyro'">角速度</button>
+              <button type="button" :class="{ active: dockChartTab === 'latency' }" @click="dockChartTab = 'latency'">延迟</button>
+              <button type="button" :class="{ active: dockChartTab === 'hw' }" @click="dockChartTab = 'hw'">算力</button>
+            </div>
+          </div>
+          <div class="dock-chart-wrap">
+            <canvas ref="dockChartRef"></canvas>
+            <span v-if="!dockChartHasData" class="dock-chart-empty">开启采集或连接蓝牙后实时绘制</span>
+          </div>
+        </div>
+
+        <!-- Dock Card 2: 4-Joint Biomechanical Arc Gauges -->
+        <div class="card dock-card">
+          <div class="dock-head">
+            <h3>生物力学关节角</h3>
+            <span class="pill" :class="vision.detected ? 'ok' : ''">{{ vision.keypointStrategy }}</span>
+          </div>
+          <div class="gauge-grid">
+            <div class="gauge-item">
+              <svg viewBox="0 0 54 32"><path class="arc-bg" d="M 5 27 A 22 22 0 0 1 49 27"/><path class="arc-val" :style="{ strokeDashoffset: arcOffset(vision.angles.leftElbow) }" d="M 5 27 A 22 22 0 0 1 49 27"/></svg>
+              <strong>{{ vision.angles.leftElbow != null ? vision.angles.leftElbow + '°' : '—' }}</strong>
+              <span>左肘</span>
+            </div>
+            <div class="gauge-item right">
+              <svg viewBox="0 0 54 32"><path class="arc-bg" d="M 5 27 A 22 22 0 0 1 49 27"/><path class="arc-val" :style="{ strokeDashoffset: arcOffset(vision.angles.rightElbow) }" d="M 5 27 A 22 22 0 0 1 49 27"/></svg>
+              <strong>{{ vision.angles.rightElbow != null ? vision.angles.rightElbow + '°' : '—' }}</strong>
+              <span>右肘</span>
+            </div>
+            <div class="gauge-item">
+              <svg viewBox="0 0 54 32"><path class="arc-bg" d="M 5 27 A 22 22 0 0 1 49 27"/><path class="arc-val" :style="{ strokeDashoffset: arcOffset(vision.angles.leftKnee) }" d="M 5 27 A 22 22 0 0 1 49 27"/></svg>
+              <strong>{{ vision.angles.leftKnee != null ? vision.angles.leftKnee + '°' : '—' }}</strong>
+              <span>左膝</span>
+            </div>
+            <div class="gauge-item right">
+              <svg viewBox="0 0 54 32"><path class="arc-bg" d="M 5 27 A 22 22 0 0 1 49 27"/><path class="arc-val" :style="{ strokeDashoffset: arcOffset(vision.angles.rightKnee) }" d="M 5 27 A 22 22 0 0 1 49 27"/></svg>
+              <strong>{{ vision.angles.rightKnee != null ? vision.angles.rightKnee + '°' : '—' }}</strong>
+              <span>右膝</span>
+            </div>
+          </div>
+          <div class="dock-sub-foot">
+            <span>人数 {{ vision.people }}</span>
+            <span>可靠点 {{ vision.totalPoints ? (vision.reliablePoints + '/' + vision.totalPoints) : '—' }}</span>
+            <span>置信度 {{ vision.avgConfidence != null ? vision.avgConfidence + '%' : '—' }}</span>
+          </div>
+        </div>
+
+        <!-- Dock Card 3: Engine & System Hardware Monitor -->
+        <div class="card dock-card">
+          <div class="dock-head">
+            <h3>引擎与主机算力</h3>
+            <span class="pill" :class="sys.online ? 'ok' : 'err'">{{ sys.online ? '在线' : '离线' }}</span>
+          </div>
+          <div class="hw-grid">
+            <div class="hw-cell">
+              <div class="hw-cell-top"><span>预览 / 推理</span><span>FPS</span></div>
+              <strong>{{ vision.previewFps ?? '—' }} <small>/ {{ vision.inferFps ?? '—' }}</small></strong>
+              <div class="bar-track"><div class="bar-fill" :style="{ width: Math.min(100, ((vision.inferFps || 0) / 30) * 100) + '%' }"></div></div>
+            </div>
+            <div class="hw-cell">
+              <div class="hw-cell-top"><span>延迟 / 模型</span><span>ms</span></div>
+              <strong>{{ vision.latency ?? '—' }} <small>/ {{ vision.modelMs ?? '—' }}</small></strong>
+              <div class="bar-track"><div class="bar-fill cyan" :style="{ width: Math.min(100, ((vision.latency || 0) / 120) * 100) + '%' }"></div></div>
+            </div>
+            <div class="hw-cell">
+              <div class="hw-cell-top"><span>CPU / 内存</span><span>{{ sys.memDetail }}</span></div>
+              <strong>{{ sys.cpu != null ? sys.cpu + '%' : '—' }} <small>/ {{ sys.memPct != null ? sys.memPct + '%' : '—' }}</small></strong>
+              <div class="bar-track"><div class="bar-fill amber" :style="{ width: (sys.cpu || 0) + '%' }"></div></div>
+            </div>
+            <div class="hw-cell">
+              <div class="hw-cell-top"><span>GPU / 显存</span><span>{{ sys.vramDetail }}</span></div>
+              <strong>{{ sys.gpu != null ? sys.gpu + '%' : '—' }} <small v-if="sys.gpuTemp != null">{{ sys.gpuTemp }}°C</small></strong>
+              <div class="bar-track"><div class="bar-fill violet" :style="{ width: (sys.gpu || 0) + '%' }"></div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT PANE: All-in-One AI Workbench + Always-Pinned BLE Racket Panel -->
+    <aside class="right-pane">
+      <section class="card workbench-card">
+        <div class="wb-tabs" role="tablist">
+          <button class="wb-tab" :class="{ active: activeTab === 'collect' }" @click="activeTab = 'collect'" type="button">
+            <span>01 采集</span><em>{{ dataset.total }}</em>
+          </button>
+          <button class="wb-tab" :class="{ active: activeTab === 'train' }" @click="activeTab = 'train'" type="button">
+            <span>02 训练</span><em>{{ models.list.length }}</em>
+          </button>
+          <button class="wb-tab" :class="{ active: activeTab === 'infer' }" @click="activeTab = 'infer'" type="button">
+            <span>03 推理</span>
+          </button>
+          <button class="wb-tab" :class="{ active: activeTab === 'assets' }" @click="activeTab = 'assets'" type="button">
+            <span>资产</span>
+          </button>
+        </div>
+
+        <!-- ===== TAB 01: LABELED DATA COLLECTION ===== -->
+        <div v-if="activeTab === 'collect'" class="wb-body">
+          <div>
+            <div class="sec-head">
+              <h3>选择羽毛球动作标签</h3>
+              <span class="pill info">当前：{{ collect.selectedLabelName }}</span>
+            </div>
+            <p class="sec-sub">选择动作类别并采集多模态（骨骼 + 蓝牙 IMU）训练样本</p>
+          </div>
+
+          <div class="label-matrix">
+            <button
+              v-for="item in mergedLabels"
+              :key="item.label"
+              type="button"
+              class="label-chip"
+              :class="{ selected: collect.selectedLabel === item.label }"
+              @click="selectLabel(item)"
+            >
+              <span>{{ item.name }}</span><em>{{ item.count }}</em>
+            </button>
+          </div>
+
+          <div class="inline-input-row">
+            <input class="txt-input" v-model="collect.customLabel" placeholder="自定义动作（如：反手杀球）" maxlength="20" @keyup.enter="applyCustomLabel">
+            <button class="btn-secondary btn-sm" type="button" @click="applyCustomLabel">设为标签</button>
+          </div>
+
+          <div class="capture-box" :class="{ active: collect.capturing }">
+            <div class="row-between">
+              <span>采集模式</span>
+              <div class="segmented">
+                <button v-for="d in [0, 3, 5]" :key="d" type="button" :class="{ active: collect.durationSec === d }" @click="collect.durationSec = d">
+                  {{ d === 0 ? '手动起止' : (d + ' 秒') }}
+                </button>
+              </div>
+            </div>
+            <button
+              :class="collect.capturing ? 'btn-secondary recording btn-full' : 'btn-primary btn-full'"
+              type="button"
+              @click="toggleSampleCapture"
+            >
+              <span v-if="collect.capturing" class="rec-dot"></span>
+              <i v-else data-lucide="circle-dot"></i>
+              <span>{{ collect.capturing ? ('停止并保存「' + collect.selectedLabelName + '」') : ('开始采集「' + collect.selectedLabelName + '」样本') }}</span>
+            </button>
+            <div class="live-counters">
+              <div><span>时长</span><b>{{ collect.elapsedSec.toFixed(1) }}s</b></div>
+              <div><span>骨骼帧</span><b>{{ collect.poseCount }}</b></div>
+              <div><span>IMU 包</span><b>{{ collect.imuCount }}</b></div>
+            </div>
+          </div>
+
+          <div class="sec-head">
+            <h3>最近已采样本 ({{ dataset.total }})</h3>
+            <button class="link-pill" type="button" @click="activeTab = 'train'">去 02 训练 →</button>
+          </div>
+
+          <div v-if="!dataset.samples.length" class="empty-box">
+            暂无训练样本。开启左侧摄像头或连接蓝牙球拍后点击「开始采集」，至少采集 2 类共 4 条即可训练专属模型。
+          </div>
+          <div v-else class="compact-list">
+            <div v-for="s in dataset.samples.slice(0, 5)" :key="s.id" class="list-row">
+              <div>
+                <strong>{{ s.labelName }} <span class="pill">{{ modalityText(s.modality) }}</span></strong>
+                <small>{{ s.durationSec }}s · 骨骼 {{ s.poseFramesCount }} 帧 · IMU {{ s.imuSamplesCount }} 包</small>
+              </div>
+              <button class="btn-secondary btn-sm" type="button" @click="deleteSample(s.id)">删除</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- ===== TAB 02: PYTORCH MODEL TRAINING ===== -->
+        <div v-if="activeTab === 'train'" class="wb-body">
+          <div class="sec-head">
+            <h3>数据集与 PyTorch 训练</h3>
+            <span class="pill" :class="dataset.readiness.ready ? 'ok' : 'warn'">
+              {{ dataset.readiness.ready ? '可训练' : '样本待补充' }}
+            </span>
+          </div>
+
+          <div class="mini-kpi-4">
+            <div><span>总样本</span><strong>{{ dataset.total }}</strong></div>
+            <div><span>类别数</span><strong>{{ dataset.distinctClasses }}</strong></div>
+            <div><span>融合样本</span><strong>{{ dataset.modalityCounts.fusion || 0 }}</strong></div>
+            <div><span>算力</span><strong>{{ train.device }}</strong></div>
+          </div>
+
+          <div v-if="dataset.classCounts.length" class="prob-list">
+            <div v-for="c in dataset.classCounts" :key="c.label" class="prob-item">
+              <div class="prob-head"><span>{{ c.name }}</span><span>{{ c.count }} 条</span></div>
+              <div class="bar-track"><div class="bar-fill" :style="{ width: Math.round((c.count / maxClassCount) * 100) + '%' }"></div></div>
+            </div>
+          </div>
+          <p class="sec-sub">{{ dataset.readiness.message }}</p>
+
+          <div class="form-grid">
+            <label class="field-col">
+              <span>模型名称</span>
+              <input v-model="train.modelName" placeholder="例如：羽球高远杀球分类器 v1">
+            </label>
+            <label class="field-col">
+              <span>输入特征模态</span>
+              <select v-model="train.modality">
+                <option value="fusion">视觉骨骼 + BLE IMU 融合 (54维 · 推荐)</option>
+                <option value="pose">仅视觉骨骼特征 (28维)</option>
+                <option value="imu">仅球拍蓝牙 IMU 特征 (26维)</option>
+              </select>
+            </label>
+            <div class="form-row-3">
+              <label class="field-col"><span>Epochs</span><input type="number" min="10" max="300" step="10" v-model.number="train.epochs"></label>
+              <label class="field-col"><span>学习率</span><input type="number" min="0.0001" max="0.05" step="0.0005" v-model.number="train.lr"></label>
+              <label class="field-col">
+                <span>隐层维度</span>
+                <select v-model.number="train.hiddenDim"><option :value="64">64</option><option :value="128">128</option><option :value="256">256</option></select>
+              </label>
+            </div>
+            <button class="btn-primary btn-full" type="button" :disabled="train.status === 'running'" @click="startTraining">
+              <i data-lucide="play"></i>
+              <span>{{ train.status === 'running' ? ('训练中 ' + train.progress + '%…') : '启动 PyTorch 模型训练' }}</span>
+            </button>
+          </div>
+
+          <!-- Live Training Progress & Curve -->
+          <div class="capture-box">
+            <div class="row-between">
+              <span>Epoch {{ train.epoch }} / {{ train.totalEpochs }}</span>
+              <span class="pill" :class="train.status === 'completed' ? 'ok' : train.status === 'running' ? 'warn' : train.status === 'failed' ? 'err' : ''">
+                {{ train.status === 'running' ? '训练中' : train.status === 'completed' ? '已完成' : train.status === 'failed' ? '失败' : '空闲' }}
+              </span>
+            </div>
+            <div class="bar-track" style="height:6px"><div class="bar-fill" :style="{ width: train.progress + '%' }"></div></div>
+            <div class="mini-kpi-4">
+              <div><span>Loss</span><strong>{{ train.loss != null ? train.loss.toFixed(3) : '—' }}</strong></div>
+              <div><span>训练%</span><strong>{{ train.trainAcc != null ? train.trainAcc : '—' }}</strong></div>
+              <div><span>验证%</span><strong>{{ train.valAcc != null ? train.valAcc : '—' }}</strong></div>
+              <div><span>耗时</span><strong>{{ train.elapsedSec ? train.elapsedSec + 's' : '—' }}</strong></div>
+            </div>
+            <div class="train-chart-box">
+              <canvas ref="trainChartRef"></canvas>
+              <span v-if="!train.history.length" class="dock-chart-empty">启动训练后实时绘制收敛曲线</span>
+            </div>
+          </div>
+
+          <div class="sec-head">
+            <h3>已训练模型 ({{ models.list.length }})</h3>
+            <button class="link-pill" type="button" @click="activeTab = 'infer'">去 03 推理 →</button>
+          </div>
+          <div v-if="!models.list.length" class="empty-box">暂无已训练权重，完成训练后将自动保存并部署。</div>
+          <div v-else class="compact-list">
+            <div v-for="m in models.list" :key="m.id" class="list-row" :class="{ highlight: m.id === models.activeId }">
+              <div>
+                <strong>{{ m.name }} <span v-if="m.id === models.activeId" class="pill ok">已部署</span></strong>
+                <small>{{ modalityText(m.modality) }} · {{ m.classes.length }}类 · 训练{{ m.trainAcc }}%<template v-if="m.valAcc != null"> / 验证{{ m.valAcc }}%</template></small>
+              </div>
+              <div class="list-actions">
+                <button v-if="m.id !== models.activeId" class="btn-primary btn-sm" type="button" @click="activateModel(m.id)">部署</button>
+                <button class="btn-secondary btn-sm" type="button" @click="deleteModel(m.id)">删</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- ===== TAB 03: REAL-TIME ACTION INFERENCE ===== -->
+        <div v-if="activeTab === 'infer'" class="wb-body">
+          <div class="sec-head">
+            <h3>羽球动作实时识别</h3>
+            <label class="check-inline">
+              <input type="checkbox" v-model="infer.autoEnabled">
+              <span>自动推理</span>
+            </label>
+          </div>
+
+          <div class="pred-hero">
+            <small>{{ models.activeModel ? (models.activeModel.name + ' · ' + modalityText(models.activeModel.modality)) : '未部署自定义动作模型' }}</small>
+            <strong>{{ models.activeModel ? infer.predictedName : '待部署模型' }}</strong>
+            <div class="pred-conf">
+              <span>置信度</span>
+              <b>{{ infer.confidence != null ? (infer.confidence + '% · ' + infer.inferenceMs + 'ms') : '—' }}</b>
+            </div>
+          </div>
+
+          <div v-if="!models.activeModel" class="empty-box">
+            尚未训练并部署羽毛球动作分类器。请先在「01 采集」录入至少 2 类动作样本，并在「02 训练」一键生成模型。
+            <div style="display:flex;gap:8px;justify-content:center;margin-top:10px">
+              <button class="btn-primary btn-sm" type="button" @click="activeTab = 'collect'">01 去采集</button>
+              <button class="btn-secondary btn-sm" type="button" @click="activeTab = 'train'">02 去训练</button>
+            </div>
+          </div>
+
+          <div v-else-if="infer.probabilities.length" class="prob-list">
+            <div v-for="(p, idx) in infer.probabilities" :key="p.label" class="prob-item" :class="{ top: idx === 0 }">
+              <div class="prob-head"><span>{{ p.name }}</span><span>{{ Math.round(p.score * 100) }}%</span></div>
+              <div class="bar-track"><div class="bar-fill" :class="{ cyan: idx > 0 }" :style="{ width: Math.round(p.score * 100) + '%' }"></div></div>
+            </div>
+          </div>
+
+          <div class="sec-head">
+            <h3>击球动作事件流</h3>
+            <button v-if="infer.eventLog.length" class="link-pill" type="button" @click="infer.eventLog = []">清空</button>
+          </div>
+          <div v-if="!infer.eventLog.length" class="empty-box">
+            开启左侧摄像头（并可选连上蓝牙球拍）后，识别到的羽毛球击球动作将实时滚动记录在此。
+          </div>
+          <div v-else class="compact-list">
+            <div v-for="ev in infer.eventLog" :key="ev.id" class="list-row">
+              <strong>{{ ev.name }}</strong>
+              <small>置信度 {{ ev.conf }}% · {{ ev.time }}</small>
+            </div>
+          </div>
+        </div>
+
+        <!-- ===== TAB 04: DATASET, MODELS & ARCHIVES ASSET HUB ===== -->
+        <div v-if="activeTab === 'assets'" class="wb-body">
+          <div class="sec-head">
+            <div class="segmented">
+              <button type="button" :class="{ active: assetSubTab === 'dataset' }" @click="assetSubTab = 'dataset'">训练集 ({{ dataset.total }})</button>
+              <button type="button" :class="{ active: assetSubTab === 'models' }" @click="assetSubTab = 'models'">模型 ({{ models.list.length }})</button>
+              <button type="button" :class="{ active: assetSubTab === 'archive' }" @click="assetSubTab = 'archive'">档案 ({{ archives.length }})</button>
+            </div>
+            <a v-if="assetSubTab === 'dataset'" href="/api/dataset/export" class="link-pill" style="text-decoration:none">导出 JSON</a>
+          </div>
+
+          <template v-if="assetSubTab === 'dataset'">
+            <div v-if="!dataset.samples.length" class="empty-box">暂无标注训练样本。</div>
+            <div v-else class="compact-list">
+              <div v-for="s in dataset.samples" :key="s.id" class="list-row">
+                <div>
+                  <strong>{{ s.labelName }} <span class="pill">{{ modalityText(s.modality) }}</span></strong>
+                  <small>{{ s.durationSec }}s · 骨骼 {{ s.poseFramesCount }} · IMU {{ s.imuSamplesCount }} · 峰值 {{ s.peakAccelG }}g</small>
+                </div>
+                <button class="btn-secondary btn-sm" type="button" @click="deleteSample(s.id)">删除</button>
+              </div>
+            </div>
+          </template>
+
+          <template v-if="assetSubTab === 'models'">
+            <div v-if="!models.list.length" class="empty-box">暂无已训练动作模型。</div>
+            <div v-else class="compact-list">
+              <div v-for="m in models.list" :key="m.id" class="list-row" :class="{ highlight: m.id === models.activeId }">
+                <div>
+                  <strong>{{ m.name }} <span v-if="m.id === models.activeId" class="pill ok">部署中</span></strong>
+                  <small>{{ modalityText(m.modality) }} · {{ m.sampleCount }}样本 · {{ m.device }} · {{ m.createdAt }}</small>
+                </div>
+                <div class="list-actions">
+                  <button v-if="m.id !== models.activeId" class="btn-primary btn-sm" type="button" @click="activateModel(m.id)">部署</button>
+                  <button class="btn-secondary btn-sm" type="button" @click="deleteModel(m.id)">删</button>
+                </div>
+              </div>
+            </div>
+          </template>
+
+          <template v-if="assetSubTab === 'archive'">
+            <input class="txt-input" v-model="archiveSearch" placeholder="按名称、模型筛选本地档案…">
+            <div v-if="!filteredArchives.length" class="empty-box">暂无离线分析或同步录制档案。</div>
+            <div v-else class="compact-list">
+              <div v-for="r in filteredArchives" :key="r.id" class="list-row">
+                <div>
+                  <strong><span class="pill" :class="r.kind === 'session' ? 'ok' : 'info'">{{ r.kind === 'session' ? '录制' : '单帧' }}</span> {{ r.name }}</strong>
+                  <small>{{ Number(r.time || 0).toFixed(1) }}s · {{ r.people }}人 · {{ new Date(r.created).toLocaleString('zh-CN') }}</small>
+                </div>
+                <div class="list-actions">
+                  <button class="btn-secondary btn-sm" type="button" @click="exportArchiveJson(r)">JSON</button>
+                  <button class="btn-secondary btn-sm" type="button" @click="exportArchiveCsv(r)">CSV</button>
+                  <button class="btn-secondary btn-sm" type="button" @click="deleteArchiveRecord(r.id)">删</button>
+                </div>
+              </div>
+            </div>
+          </template>
+        </div>
+      </section>
+
+      <!-- RIGHT BOTTOM: ALWAYS-PINNED BLE RACKET INSTRUMENT PANEL -->
+      <section class="card ble-pinned-card">
+        <div class="ble-pin-head">
+          <div class="ble-pin-title">
+            <span class="dot" :class="bleDotClass"></span>
+            <span>球拍 BLE 遥测</span>
+            <span v-if="ble.selected?.calibrated" class="pill ok">已归零</span>
+          </div>
+          <span class="ble-pin-meta" v-if="ble.active">{{ ble.selected.sampleRateHz.toFixed(1) }}Hz · 丢包 {{ ble.selected.lossRate }}%</span>
+          <button class="link-pill" type="button" @click="bleDrawerOpen = true">蓝牙管理 →</button>
+        </div>
+
+        <div class="swing-meters">
+          <div class="swing-m">
+            <div class="swing-m-top">
+              <span>合加速度 |a|</span>
+              <small>峰 {{ ble.active && ble.selected.peakAccelG ? ble.selected.peakAccelG.toFixed(1) + 'g' : '—' }}</small>
+            </div>
+            <strong>{{ ble.active && ble.selected.sample?.accel_magnitude_g != null ? ble.selected.sample.accel_magnitude_g.toFixed(2) + ' g' : '—' }}</strong>
+            <div class="bar-track"><div class="bar-fill" :style="{ width: accelBarPct + '%' }"></div></div>
+          </div>
+          <div class="swing-m">
+            <div class="swing-m-top">
+              <span>合角速度 |ω|</span>
+              <small>峰 {{ ble.active && ble.selected.peakGyroDps ? Math.round(ble.selected.peakGyroDps) + '°/s' : '—' }}</small>
+            </div>
+            <strong>{{ ble.active && ble.selected.sample?.gyro_magnitude_dps != null ? Math.round(ble.selected.sample.gyro_magnitude_dps) + ' °/s' : '—' }}</strong>
+            <div class="bar-track"><div class="bar-fill cyan" :style="{ width: gyroBarPct + '%' }"></div></div>
+          </div>
+        </div>
+
+        <div class="axis-6">
+          <span v-for="a in imuAxes" :key="a.k">{{ a.k }}<b>{{ a.v }}</b></span>
+        </div>
+      </section>
+    </aside>
+  </main>
+
+  <!-- ================= VISUAL INFERENCE SETTINGS POPOVER ================= -->
+  <section v-if="settingsOpen" class="card settings-popover" @click.stop>
+    <div class="sec-head" style="margin-bottom:10px">
+      <h3>视觉姿态引擎与画质设置</h3>
+      <button class="tool-sq" type="button" @click="settingsOpen = false"><i data-lucide="x"></i></button>
+    </div>
+    <label class="set-field">
+      <span>关键点后端策略<small>热切换当前环境可用模型</small></span>
+      <select class="sel" :value="sys.selectedBackend" @change="selectPoseBackend($event.target.value)">
+        <option v-for="b in sys.backends" :key="b.id" :value="b.id" :disabled="!b.available">{{ b.available ? b.name : (b.name + ' · 不可用') }}</option>
+      </select>
+    </label>
+    <label class="set-field">
+      <span>人体检测置信度<small>低于该值的人体将被过滤</small></span>
+      <input class="sel sm" type="number" min="0" max="1" step="0.05" :value="cam.config.confidence" @change="applyCamConfig({ confidence: Number($event.target.value) })">
+    </label>
+    <label class="set-field">
+      <span>关键点显示阈值<small>控制弱置信度关键点显隐</small></span>
+      <input class="sel sm" type="number" min="0" max="1" step="0.05" :value="cam.config.display" @change="applyCamConfig({ display: Number($event.target.value) })">
+    </label>
+    <div class="set-field">
+      <span>模型输入尺寸<small>影响精度与推理速度</small></span>
+      <div class="segmented">
+        <button v-for="sz in [480, 640, 960]" :key="sz" type="button" :class="{ active: cam.config.imgsz === sz }" @click="applyCamConfig({ imgsz: sz })">{{ sz }}</button>
+      </div>
+    </div>
+    <label class="set-field">
+      <span>推理帧率上限<small>节能或全速运行</small></span>
+      <select class="sel sm" :value="cam.config.inferCapFps" @change="applyCamConfig({ inferCapFps: Number($event.target.value) })">
+        <option :value="0">全速</option><option :value="30">30 FPS</option><option :value="15">15 FPS</option>
+      </select>
+    </label>
+    <label class="set-field">
+      <span>JPEG 传输画质<small>二进制帧压缩质量</small></span>
+      <select class="sel sm" :value="cam.config.jpegQuality" @change="applyCamConfig({ jpegQuality: Number($event.target.value) })">
+        <option :value="0.65">低延迟 65%</option><option :value="0.78">均衡 78%</option><option :value="0.90">高细节 90%</option>
+      </select>
+    </label>
+  </section>
+
+  <!-- ================= SLIDE-OVER BLUETOOTH CONNECTION DRAWER ================= -->
+  <div v-if="bleDrawerOpen" class="backdrop" @click="bleDrawerOpen = false"></div>
+  <aside v-if="bleDrawerOpen" class="ble-drawer" aria-label="蓝牙 IMU 连接管理">
+    <header class="ble-drawer-head">
+      <div class="ble-head-left">
+        <span class="ble-radar" :class="{ scanning: ble.scanning }"><i data-lucide="bluetooth"></i></span>
+        <div>
+          <h3 style="font-size:15px;font-weight:800">蓝牙传感器连接管理</h3>
+          <p style="font-size:11px;color:var(--muted);margin-top:2px">低功耗蓝牙 BLE · 协议 v1 (50 Hz · 防干扰调度)</p>
+        </div>
+      </div>
+      <button class="tool-sq" type="button" @click="bleDrawerOpen = false"><i data-lucide="x"></i></button>
+    </header>
+
+    <div class="ble-drawer-body">
+      <div>
+        <div class="segmented" style="display:grid;grid-template-columns:1fr 1fr;width:100%">
+          <button type="button" :class="{ active: ble.mode === 'bridge' }" @click="setBleMode('bridge')">本机蓝牙桥接 (推荐)</button>
+          <button type="button" :class="{ active: ble.mode === 'web_bluetooth' }" :disabled="!ble.webSupported" @click="setBleMode('web_bluetooth')">Web Bluetooth 直连</button>
+        </div>
+        <p class="sec-sub" style="margin-top:7px">
+          {{ ble.mode === 'bridge' ? '通过本机 Python Bleak 桥接服务 + WebSocket 实时推流，连接期间自动暂停扫描防止 Windows 蓝牙信道冲突。' : '通过 Chrome/Edge 原生 Web Bluetooth API 直连传感器并解析 20 字节协议。' }}
+        </p>
+      </div>
+
+      <div v-if="ble.adapterError" class="ble-alert">{{ ble.adapterError }}</div>
+
+      <div style="display:flex;align-items:center;flex-wrap:wrap;gap:10px">
+        <button
+          class="btn-primary btn-sm"
+          type="button"
+          :disabled="ble.mode === 'bridge' && (ble.scanning || ble.active || ['connecting','reconnecting'].includes(ble.selected?.status))"
+          @click="scanBle"
+        >
+          {{ ble.mode === 'web_bluetooth' ? (ble.active ? '更换设备' : '选择并连接设备') : (ble.scanning ? '扫描中 (5s)…' : (ble.active ? '连接中暂停扫描' : '扫描附近设备')) }}
+        </button>
+        <label class="check-inline"><input type="checkbox" :checked="ble.autoReconnect" @change="toggleBleAutoReconnect"><span>断线自动重连</span></label>
+        <label v-if="ble.mode === 'bridge'" class="check-inline"><input type="checkbox" :checked="ble.includeAll" @change="toggleBleIncludeAll"><span>显示全部 BLE</span></label>
+      </div>
+
+      <div class="mini-kpi-4" style="grid-template-columns:repeat(3,1fr)">
+        <div><span>实测频率</span><strong>{{ ble.active ? (ble.selected.sampleRateHz.toFixed(1) + ' Hz') : '—' }}</strong></div>
+        <div><span>丢包率</span><strong>{{ ble.active ? (ble.selected.lossRate + '%') : '—' }}</strong></div>
+        <div><span>信号 RSSI</span><strong>{{ ble.selected?.rssi != null ? (ble.selected.rssi + ' dBm') : '—' }}</strong></div>
+      </div>
+
+      <div style="display:flex;flex-wrap:wrap;gap:8px">
+        <button class="btn-secondary btn-sm" type="button" :disabled="!ble.active" @click="calibrateBle(false)">静止归零校准 (Tare)</button>
+        <button v-if="ble.selected?.calibrated" class="btn-secondary btn-sm" type="button" @click="calibrateBle(true)">清除归零</button>
+        <button class="btn-secondary btn-sm" type="button" :disabled="!ble.active" @click="resetBleStats">重置计数</button>
+      </div>
+
+      <div class="compact-list">
+        <div v-if="!ble.devices.length" class="empty-box">暂未发现传感器，请确认 ESP32 已上电并点击「扫描附近设备」。</div>
+        <div v-for="dev in ble.devices" :key="dev.id" class="ble-dev-card" :class="{ connected: dev.status === 'connected' }">
+          <div style="min-width:0;flex:1">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <strong style="font-size:13px">{{ dev.name }}</strong>
+              <span class="pill" :class="bleStatusBadge(dev).cls">{{ bleStatusBadge(dev).text }}</span>
+              <span class="pill">{{ dev.serviceMatched ? 'IMU v1' : '通用 BLE' }}</span>
+            </div>
+            <div class="ble-dev-meta">
+              <span>{{ dev.address || '未发现地址' }}</span>
+              <span style="display:inline-flex;align-items:center;gap:4px">
+                <span class="sig-bars"><i v-for="n in 4" :key="n" :class="{ on: n <= signalLevel(dev.signalQuality) }"></i></span>
+                {{ signalText(dev.signalQuality, dev.rssi) }}
+              </span>
+            </div>
+            <p v-if="dev.error" style="font-size:11px;color:var(--err);margin-top:5px">{{ dev.error }}</p>
+          </div>
+          <button
+            :class="['connected','connecting','reconnecting'].includes(dev.status) ? 'btn-secondary btn-sm' : 'btn-primary btn-sm'"
+            type="button"
+            @click="toggleDeviceConnect(dev)"
+          >
+            {{ dev.status === 'connected' ? '断开' : ['connecting','reconnecting'].includes(dev.status) ? '取消' : '连接' }}
+          </button>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- ================= TOAST NOTIFICATIONS ================= -->
+  <div class="toast-stack" aria-live="polite">
+    <div v-for="t in toasts" :key="t.id" class="toast-item" :class="t.tone">{{ t.message }}</div>
+  </div>
+</div>
+
+<script src="/static/vendor/lucide.min.js" defer></script>
+<script src="/static/vendor/chart.umd.js" defer></script>
+<script src="/static/vendor/vue.global.prod.js" defer></script>
+<script src="/static/ble-client.js?v=20261215-vue1" defer></script>
+<script src="/static/camera-manager.js?v=20261215-vue1" defer></script>
+<script src="/static/studio-app.js?v=20261215-vue1" defer></script>
+</body>
+</html>
