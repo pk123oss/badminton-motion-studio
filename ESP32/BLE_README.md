@@ -24,17 +24,18 @@ and sequence gaps, then exits. Windows Bluetooth pairing is not required.
 Device name: `Badminton-IMU-01` (unit one).
 Service UUID: `e3180c11-41ae-4c18-8ec5-522e6c753ef7`.
 Notify characteristic UUID: `e3180c12-41ae-4c18-8ec5-522e6c753ef7`.
-Notifications are exactly 20 bytes, little-endian `<BBHI6h>`: version `1`,
+Notifications are exactly 20 bytes, little-endian `<BBHI6h>`. They carry version `1` or `2`,
 flags `0`, sequence (u16), device millis (u32), raw ax,ay,az,gx,gy,gz
 (six signed 16-bit values). Values are unscaled register readings, not SI
-units. Sampling target is 50 Hz, but actual rate/loss must be measured.
-Browser capture, video sync, and battery operation are not yet validated.
+units. Both the Python bridge and the browser select scales by protocol.
 
-At every power-up the firmware performs a 200-sample gyro zero calibration
-(about 1.3 seconds including settling). Keep the board completely still during
-`CALIBRATION_START` and until `CALIBRATION_DONE` appears. The gyro values in
-BLE packets have this startup bias removed. Accelerometer values intentionally
-retain gravity: a stationary axis aligned with gravity is expected to be near
-`+/-16384` at the default +/-2g range, not zero. The calibration is recalculated
-on every boot because gyro bias changes with temperature and supply conditions;
-it is not permanently written to flash.
+| Protocol | Acceleration | Angular velocity | Target |
+| --- | --- | --- | --- |
+| 1 | ±2 g, 16384 LSB/g | ±250 °/s, 131 LSB/(°/s) | 50 Hz |
+| 2 | ±16 g, 2048 LSB/g | ±2000 °/s, 16.4 LSB/(°/s) | 100 Hz |
+
+The sketch defaults to protocol 2. It verifies the range registers before advertising and sends the original six readings. After connecting, place the racket on a stable surface for one second and use the software tare. The recorded raw counts retain the original bias. Confirm a norm near 1 g and near zero rotation, then check the observed rate and sequence gaps on the intended computer. High-speed swings may still exceed the range.
+
+Set `PROTOCOL` to 1 before compiling to reproduce the earlier 50 Hz configuration. Keep the board still at boot for its 200-sample gyro calibration. The v1 firmware removes this startup bias before transmission. Older hardware works without flashing. Switching ranges cannot recover peaks clipped in older files.
+
+The scale factors follow the [MPU-6050 product specification, sections 6.1 and 6.2](https://cdn.sparkfun.com/assets/a/4/6/8/e/MPU_6050.pdf).

@@ -32,7 +32,7 @@ async def main():
             print(f"Unexpected length: {len(data)}")
             return
         version, flags, seq, ms, *axes = PACKET.unpack(data)
-        if version != 1 or flags != 0:
+        if version not in (1, 2) or flags != 0:
             print(f"Unexpected protocol: {version}, {flags}")
             return
         if last is not None:
@@ -40,7 +40,7 @@ async def main():
         last = seq
         count += 1
         if count <= 5 or count % 50 == 0:
-            print(f"seq={seq} ms={ms} raw={axes} count={count} gaps={gaps}")
+            print(f"v{version} seq={seq} ms={ms} raw={axes} count={count} gaps={gaps}")
 
     async with BleakClient(device) as client:
         print(f"Connected to {device.name}; receiving for 15 seconds...")

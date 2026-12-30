@@ -14,6 +14,20 @@ Good-Badminton-main/
 *.onnx
 *.bin
 *.zip
+!hardware/*/*-Gerber.zip
+/.demo/
+/.sync-repo/
+/dist/
+/github/
+*.mp4
+*.webm
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+.env
 
 # ESP32 build artifacts
 ESP32/**/build*/

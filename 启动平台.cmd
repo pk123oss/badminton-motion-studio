@@ -43,15 +43,17 @@ if "%PORT%"=="" set "PORT=8000"
 
 set "PORT_STATE=FREE"
 set "PORT_VAL=%PORT%"
-for /f "tokens=1,2 delims=:" %%A in ('"%PY%" "%ROOT%\local_runtime.py" --check-port %PORT%') do (
+for /f "tokens=1,2 delims=:" %%A in ('.venv-python\Scripts\python.exe local_runtime.py --check-port %PORT%') do (
     set "PORT_STATE=%%A"
     set "PORT_VAL=%%B"
 )
 
 if "%PORT_STATE%"=="ALIVE" (
-    echo [提示] 平台服务已在 http://127.0.0.1:%PORT_VAL% 运行，正在直接打开浏览器...
-    start "" "http://127.0.0.1:%PORT_VAL%"
-    timeout /t 2 >nul
+    echo [提示] 平台服务已在 http://127.0.0.1:%PORT_VAL% 运行。
+    if not "%MOTION_NO_BROWSER%"=="1" (
+        start "" "http://127.0.0.1:%PORT_VAL%"
+        timeout /t 2 >nul
+    )
     exit /b 0
 )
 

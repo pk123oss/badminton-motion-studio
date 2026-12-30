@@ -26,7 +26,7 @@ import time
 from typing import Any
 
 from bleak import BleakClient, BleakScanner
-from imu_units import sample_features
+from imu_units import SCALES, sample_features
 
 logger = logging.getLogger("badminton.imu")
 
@@ -71,7 +71,7 @@ def classify_ble_error(exc: Exception | str) -> tuple[str, str]:
     if any(k in lower for k in ("unreachable", "access denied", "refused", "failed to connect")):
         return "CONNECT_FAILED", "设备连接被拒绝或信号过弱，请靠近主机并重试"
     if any(k in lower for k in ("characteristic", "service", "gatt")):
-        return "GATT_ERROR", "未找到兼容的 IMU 数据服务特征，请确认固件协议版本 (v1)"
+        return "GATT_ERROR", "未找到兼容的 IMU 数据服务特征，请确认固件协议版本 (v1/v2)"
     return "BLE_ERROR", text
 
 
@@ -140,7 +140,7 @@ class DeviceState:
             "gaps": self.gaps,
             "lossRate": self.loss_rate_percent(),
             "sampleRateHz": self.sample_rate_hz(now),
-            "targetRateHz": TARGET_SAMPLE_HZ,
+            "targetRateHz": 100 if self.sample.get("protocol") == 2 else TARGET_SAMPLE_HZ,
             "reconnectAttempts": self.reconnect_attempts,
             "maxReconnectAttempts": MAX_RECONNECT_ATTEMPTS,
             "autoReconnect": self.auto_reconnect,
@@ -546,7 +546,7 @@ class ImuBridge:
             return
 
         version, flags, seq, timestamp, *axes = PACKET.unpack(data)
-        if version != 1 or flags != 0:
+        if version not in SCALES or flags != 0:
             with self._lock:
                 state.error = f"不支持的数据协议 v{version}/flags={flags}"
                 state.error_code = "UNSUPPORTED_PROTOCOL"
@@ -554,20 +554,25 @@ class ImuBridge:
 
         now = time.time()
         with self._lock:
-            gap = state.last_sequence is None or seq != (state.last_sequence + 1) % 65536
+            if state.sample.get("protocol", version) != version:
+                state.gyro_offset = None
+                state.raw_gyro_window.clear()
+            gap = state.last_sequence is not None and seq != (state.last_sequence + 1) % 65536
             if state.last_sequence is not None:
                 state.gaps += (seq - state.last_sequence - 1) & 0xFFFF
             state.last_sequence = seq
             state.packets += 1
             state.last_seen = now
             state.arrival_times.append(now)
-            state.raw_gyro_window.append((axes[3], axes[4], axes[5]))
-            features = sample_features(axes, gyro_offset=state.gyro_offset)
+            state.raw_gyro_window.append(tuple(axes[3:] + axes[:3]))
+            features = sample_features(axes, gyro_offset=state.gyro_offset, protocol=version)
             state.peak_accel_g = max(state.peak_accel_g, features["accel_magnitude_g"])
             state.peak_gyro_dps = max(state.peak_gyro_dps, features["gyro_magnitude_dps"])
             state.sample = {"sequence": seq, "timestamp": timestamp, **features}
             record = {
                 **state.sample,
+                "raw": axes,
+                "deviceId": state.id,
                 "cursor": state.packets,
                 "time": now * 1000.0,
                 "gap": gap,
@@ -619,6 +624,7 @@ class ImuBridge:
                     with self._lock:
                         state.last_sequence = None
                         state.arrival_times.clear()
+                        state.raw_gyro_window.clear()
                         state.status = "connected"
                         state.connected_at = time.time()
                         state.reconnect_attempts = 0
@@ -752,9 +758,15 @@ class ImuBridge:
                 state.gyro_offset = None
                 self._broadcast_state("calibrated")
                 return self.list_devices()
-            if state.status != "connected" or len(state.raw_gyro_window) < 5:
+            if (state.status != "connected" or len(state.raw_gyro_window) < 10
+                    or time.time() - state.last_seen > 0.5):
                 raise RuntimeError("有效采样数据不足，请保持球拍静止约 1 秒后重试")
-            samples = list(state.raw_gyro_window)[-30:]
+            version = state.sample.get("protocol", 1)
+            accel, gyro = SCALES[version]
+            samples = list(state.raw_gyro_window)[-60 if version == 2 else -30:]
+            limits = (gyro * 5,) * 3 + (accel * 0.15,) * 3
+            if any(max(axis) - min(axis) > limit for axis, limit in zip(zip(*samples), limits)):
+                raise RuntimeError("检测到球拍移动，放稳 1 秒后再归零")
             count = len(samples)
             ox = sum(s[0] for s in samples) / count
             oy = sum(s[1] for s in samples) / count

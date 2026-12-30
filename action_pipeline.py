@@ -13,14 +13,17 @@ import json
 import logging
 import math
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any
 import uuid
 
 import numpy as np
+from sample_quality import FILES, annotate, inspect_capture, selection, supports
 
 logger = logging.getLogger("badminton.pipeline")
+MODEL_NAMES = {"pose": "人体关节", "imu": "球拍 IMU", "fusion": "视频与球拍融合"}
 
 DEFAULT_ACTION_LABELS: dict[str, str] = {
     "clear": "高远球",
@@ -205,12 +208,97 @@ def extract_sequence_features(
 
 
 class DatasetStore:
-    def __init__(self, dataset_dir: Path):
+    def __init__(self, dataset_dir: Path, *, capture_dir=None, pose_reader=None):
         self.dir = Path(dataset_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
+        self.capture_dir = Path(capture_dir) if capture_dir else self.dir / "采集"
+        self.pose_reader = pose_reader
         self.index_path = self.dir / "index.json"
         self._lock = threading.RLock()
         self._records: list[dict[str, Any]] = self._load_index()
+        self.review_path = self.dir / "reviews.json"
+        self._reviews = json.loads(self.review_path.read_text(encoding="utf-8-sig")) if self.review_path.exists() else {}
+        self._quality = {}
+        for record in self._records:
+            if record.get("rawFolder"):
+                self._quality[record["id"]] = inspect_capture(self.capture_dir / record["rawFolder"], record)
+
+    def _annotated(self, record):
+        key = record["id"]
+        annotated = annotate(record, self._quality.get(key, {}), self._reviews.get(key, {}))
+        if record.get("rawFolder") and not annotated.get("skeletonOnly"):
+            if (self.capture_dir / record["rawFolder"] / "pose.json").is_file():
+                annotated["skeletonOnly"] = True
+        return annotated
+
+    def skeleton_candidates(self, sample_id: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            records = list(self._records)
+        out: list[dict[str, Any]] = []
+        for rec in records:
+            if sample_id is not None and rec["id"] != sample_id:
+                continue
+            if not rec.get("rawFolder") or rec.get("modality") == "imu":
+                continue
+            folder = self.capture_dir / rec["rawFolder"]
+            if rec.get("skeletonOnly") or (folder / "pose.json").is_file():
+                continue
+            if not (folder / "video.mp4").is_file():
+                continue
+            out.append(dict(rec))
+        return out
+
+    def mark_skeleton_only(self, sample_id: str, pose_frames_count: int):
+        with self._lock:
+            rec = next((r for r in self._records if r["id"] == sample_id), None)
+            if rec is None:
+                return
+            rec["skeletonOnly"] = True
+            rec["poseFramesCount"] = int(pose_frames_count)
+            self._save_index()
+            if rec.get("rawFolder"):
+                self._quality[sample_id] = inspect_capture(self.capture_dir / rec["rawFolder"], rec)
+
+    def set_review(self, sample_id, decision, modality=None):
+        if decision not in ("auto", "include", "exclude"):
+            raise ValueError("无效的训练选择")
+        with self._lock:
+            record = next((r for r in self._records if r["id"] == sample_id), None)
+            if record is None:
+                raise KeyError(sample_id)
+            reviews = dict(self._reviews)
+            entry = dict(reviews.get(sample_id, {}))
+            if modality:
+                if not supports(record, modality):
+                    raise ValueError("此样本不支持所选训练类型")
+                targets = dict(entry.get("targets", {}))
+                if decision == "auto":
+                    targets.pop(modality, None)
+                else:
+                    targets[modality] = decision
+                if targets:
+                    entry["targets"] = targets
+                else:
+                    entry.pop("targets", None)
+            else:
+                # A whole-sample decision supersedes individual selections.
+                entry = {} if decision == "auto" else {"decision": decision}
+            if entry:
+                reviews[sample_id] = entry
+            else:
+                reviews.pop(sample_id, None)
+            tmp = self.review_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(reviews, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.review_path)
+            self._reviews = reviews
+
+    def capture_file(self, sample_id, filename):
+        with self._lock:
+            rec = next((r for r in self._records if r["id"] == sample_id), None)
+        if not rec or not rec.get("rawFolder") or filename not in FILES.get(rec.get("modality", "fusion"), ()):
+            return None
+        path = (self.capture_dir / rec["rawFolder"] / filename).resolve()
+        return path if path.is_relative_to(self.capture_dir.resolve()) and path.is_file() else None
 
     def _load_index(self) -> list[dict[str, Any]]:
         if not self.index_path.exists():
@@ -224,7 +312,58 @@ class DatasetStore:
         return []
 
     def _save_index(self):
-        self.index_path.write_text(json.dumps(self._records, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp = self.index_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self._records, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(self.index_path)
+
+    def publish_capture(self, staging: Path, stem: str, meta: dict):
+        """Allocate a global number across labels and modes, then publish atomically."""
+        quality = inspect_capture(staging, meta)
+        if quality.get("invalid"):
+            raise ValueError("样本校验失败，请检查设备是否切换或数据不完整")
+        with self._lock:
+            numbers = [int(match[1]) for item in self.capture_dir.iterdir()
+                       if item.is_dir() and not item.name.startswith(".pending-")
+                       and (match := re.search(r"(\d{3,})$", item.name))]
+            serial = max(numbers + [r.get("serial", 0) for r in self._records], default=0) + 1
+            name = f"{stem}{serial:03d}"
+            folder = self.capture_dir / name
+            if folder.exists():
+                raise ValueError("采集目录已存在，请重试")
+            record = {**meta, "id": f"raw-{uuid.uuid4().hex}", "rawFolder": name, "serial": serial}
+            staging.rename(folder)
+            self._records.insert(0, record)
+            try:
+                self._save_index()
+            except Exception:
+                self._records.pop(0)
+                # The verified originals remain available even on an index failure.
+                raise RuntimeError(f"原始文件已保存至 {folder}，但写入训练集索引失败")
+            self._quality[record["id"]] = quality
+            return self._annotated(record)
+
+    def _raw_payload(self, meta, include_pose=False, include_imu=True):
+        from raw_capture import read_imu
+
+        folder = self.capture_dir / meta["rawFolder"]
+        imu, pose = [], []
+        if include_imu and supports(meta, "imu"):
+            standalone = meta.get("modality") == "imu"
+            imu = list(read_imu(folder / ("imu.csv" if standalone else "frames.csv"),
+                                meta["imuOriginMs" if standalone else "frameOriginMs"]))
+            if not imu or len(imu) != meta["imuSamplesCount"]:
+                raise ValueError("传感器包数异常")
+        if include_pose and supports(meta, "pose"):
+            pose_cache = folder / "pose.json"
+            if pose_cache.is_file():
+                pose = json.loads(pose_cache.read_text(encoding="utf-8"))
+            else:
+                if not self.pose_reader:
+                    raise RuntimeError("未配置离线姿态引擎")
+                pose = self.pose_reader(folder / "video.mp4")
+            if not pose:
+                raise ValueError("视频中未检测到人体")
+        return {**meta, "imu": imu, "pose": pose}
 
     def add_sample(
         self,
@@ -257,8 +396,11 @@ class DatasetStore:
             default=0.0,
         )
 
-        pose_vec = _extract_pose_features(pose_frames).tolist()
-        imu_vec = _extract_imu_features(imu_samples).tolist()
+        features = {}
+        if has_pose:
+            features["pose"] = _extract_pose_features(pose_frames).tolist()
+        if has_imu:
+            features["imu"] = _extract_imu_features(imu_samples).tolist()
 
         meta = {
             "id": sample_id,
@@ -276,7 +418,7 @@ class DatasetStore:
 
         payload = {
             **meta,
-            "features": {"pose": pose_vec, "imu": imu_vec},
+            "features": features,
             "pose": pose_frames or [],
             "imu": imu_samples or [],
         }
@@ -301,63 +443,86 @@ class DatasetStore:
                 sample_file.unlink(missing_ok=True)
             return True
 
-    def load_training_rows(self, modality: str) -> list[tuple[str, str, np.ndarray]]:
-        rows: list[tuple[str, str, np.ndarray]] = []
+    def training_candidates(self, modality):
         with self._lock:
-            metas = list(self._records)
+            return [r for r in self._records if supports(r, modality) and
+                    selection(r, self._quality.get(r["id"], {}), self._reviews.get(r["id"], {}),
+                              modality)["trainingStatus"] == "ready"]
+
+    def load_training_rows(self, modality: str, candidates=None) -> list[tuple[str, str, np.ndarray]]:
+        rows: list[tuple[str, str, np.ndarray]] = []
+        metas = self.training_candidates(modality) if candidates is None else candidates
         for meta in metas:
-            if modality == "pose" and meta.get("poseFramesCount", 0) == 0:
-                continue
-            if modality == "imu" and meta.get("imuSamplesCount", 0) == 0:
+            if not supports(meta, modality):
                 continue
             path = self.dir / f"{meta['id']}.json"
-            if not path.exists():
+            if not meta.get("rawFolder") and not path.exists():
                 continue
             try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
+                raw = (self._raw_payload(meta, include_pose=modality != "imu", include_imu=modality != "pose")
+                       if meta.get("rawFolder")
+                       else json.loads(path.read_text(encoding="utf-8")))
                 feats = raw.get("features") or {}
-                pose_v = np.asarray(feats.get("pose") or _extract_pose_features(raw.get("pose", [])), dtype=np.float32)
-                imu_v = np.asarray(feats.get("imu") or _extract_imu_features(raw.get("imu", [])), dtype=np.float32)
-                if modality == "pose":
-                    vec = pose_v
-                elif modality == "imu":
-                    vec = imu_v
-                else:
-                    vec = np.concatenate([pose_v, imu_v], axis=0)
+                parts = []
+                for key, extract in (("pose", _extract_pose_features), ("imu", _extract_imu_features)):
+                    if modality not in ("fusion", key):
+                        continue
+                    if not raw.get(key):
+                        raise ValueError(f"样本缺少 {MODEL_NAMES[key]} 数据")
+                    parts.append(np.asarray(feats.get(key) or extract(raw[key]), dtype=np.float32))
+                vec = np.concatenate(parts)
                 rows.append((meta["label"], meta["labelName"], vec))
             except Exception as exc:
                 logger.warning("Skipping corrupt dataset sample %s: %s", meta["id"], exc)
         return rows
 
-    def summary(self) -> dict[str, Any]:
-        with self._lock:
-            records = list(self._records)
+    @staticmethod
+    def _counts(records, target=None):
+        counts = {"ready": 0, "review": 0, "excluded": 0}
         class_counts: dict[str, dict[str, Any]] = {}
         modality_counts = {"fusion": 0, "pose": 0, "imu": 0}
         for rec in records:
             lbl = rec["label"]
             if lbl not in class_counts:
-                class_counts[lbl] = {"label": lbl, "name": rec["labelName"], "count": 0}
+                class_counts[lbl] = {"label": lbl, "name": rec["labelName"], "count": 0, "ready": 0}
             class_counts[lbl]["count"] += 1
+            state = rec["byModality"][target] if target else rec
+            counts[state["trainingStatus"]] += 1
+            if state["trainingStatus"] == "ready":
+                class_counts[lbl]["ready"] += 1
             mod = rec.get("modality", "pose")
             if mod in modality_counts:
                 modality_counts[mod] += 1
 
         distinct_classes = len(class_counts)
         total = len(records)
-        ready = distinct_classes >= 2 and total >= 4
-        if ready:
-            msg = f"数据集就绪：{distinct_classes} 类羽毛球动作，共 {total} 条样本，可立即启动训练"
-        else:
-            msg = f"当前已采集 {distinct_classes} 类 / {total} 条样本（至少需 2 类动作、合计 ≥ 4 条样本方可训练）"
+        active_classes = sum(c["ready"] > 0 for c in class_counts.values())
+        ready = active_classes >= 2 and counts["ready"] >= 4
+        msg = f"已选 {active_classes} 类 / {counts['ready']} 条，待复核和已排除的样本不参加训练。"
+        if not ready:
+            msg += "至少需 2 类动作、合计 4 条样本。"
 
         return {
             "total": total,
             "distinctClasses": distinct_classes,
+            "trainingCounts": counts,
             "classCounts": sorted(class_counts.values(), key=lambda x: (-x["count"], x["label"])),
             "modalityCounts": modality_counts,
-            "defaultLabels": [{"label": k, "name": v} for k, v in DEFAULT_ACTION_LABELS.items()],
             "readiness": {"ready": ready, "minClasses": 2, "minSamples": 4, "message": msg},
+        }
+
+    def summary(self) -> dict[str, Any]:
+        with self._lock:
+            records = [self._annotated(r) for r in self._records]
+        groups = {m: self._counts([r for r in records if m in r["byModality"]], m) for m in FILES}
+        return {
+            **self._counts(records),
+            # Older clients default to fusion. Never count unrelated single-stream
+            # samples towards the minimum for a paired training job.
+            "readiness": groups["fusion"]["readiness"],
+            "trainingByModality": groups,
+            "captureDir": str(self.capture_dir),
+            "defaultLabels": [{"label": k, "name": v} for k, v in DEFAULT_ACTION_LABELS.items()],
             "samples": records,
         }
 
@@ -366,6 +531,13 @@ class DatasetStore:
             metas = list(self._records)
         items = []
         for meta in metas:
+            if meta.get("rawFolder"):
+                try:
+                    items.append(self._raw_payload(meta))
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    logger.warning("Cannot export sensor data for %s: %s", meta["id"], exc)
+                    items.append({**meta, "imu": [], "pose": [], "imuUnavailable": True})
+                continue
             path = self.dir / f"{meta['id']}.json"
             if path.exists():
                 try:
@@ -399,7 +571,7 @@ class ActionModelManager:
         self.dataset = dataset
         self._lock = threading.RLock()
         self._registry: dict[str, Any] = self._load_registry()
-        self._active_bundle: dict[str, Any] | None = None
+        self._active_bundles: dict[str, dict[str, Any]] = {}
         self._train_thread: threading.Thread | None = None
         self._training_state: dict[str, Any] = {
             "status": "idle",
@@ -418,8 +590,19 @@ class ActionModelManager:
             "modelId": None,
             "error": "",
         }
-        if self._registry.get("activeId"):
-            self._load_active_checkpoint(self._registry["activeId"])
+        # Legacy registries have only activeId. Keep that model as the default.
+        default = self._registry.get("activeId")
+        selected = self._registry.get("activeIds", {})
+        for meta in self._registry["models"]:
+            mode = meta["modality"]
+            if selected.get(mode, default) == meta["id"]:
+                self._load_active_checkpoint(meta["id"], mode)
+        self._sync_active_ids(default)
+
+    def _sync_active_ids(self, preferred=None):
+        ids = {key: b["id"] for key, b in self._active_bundles.items()}
+        self._registry["activeIds"] = ids
+        self._registry["activeId"] = preferred if preferred in ids.values() else next(iter(ids.values()), None)
 
     def _load_registry(self) -> dict[str, Any]:
         if not self.registry_path.exists():
@@ -435,22 +618,20 @@ class ActionModelManager:
     def _save_registry(self):
         self.registry_path.write_text(json.dumps(self._registry, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    def _load_active_checkpoint(self, model_id: str | None):
-        if not model_id:
-            self._active_bundle = None
-            return
+    def _load_active_checkpoint(self, model_id: str, mode: str) -> bool:
         ckpt_path = self.dir / f"{model_id}.pt"
         if not ckpt_path.exists():
-            self._active_bundle = None
-            return
+            return False
         try:
             import torch
 
             ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+            if ckpt["modality"] != mode or int(ckpt["in_dim"]) != {"imu": IMU_DIM, "pose": POSE_DIM, "fusion": FUSION_DIM}[mode]:
+                raise ValueError("模型类型或输入维度不一致")
             net = _build_mlp(int(ckpt["in_dim"]), int(ckpt["hidden_dim"]), len(ckpt["classes"]))
             net.load_state_dict(ckpt["state_dict"])
             net.eval()
-            self._active_bundle = {
+            self._active_bundles[mode] = {
                 "id": model_id,
                 "name": ckpt["model_name"],
                 "modality": ckpt["modality"],
@@ -460,9 +641,10 @@ class ActionModelManager:
                 "std": np.asarray(ckpt["std"], dtype=np.float32),
                 "net": net,
             }
+            return True
         except Exception as exc:
             logger.warning("Failed to load action checkpoint %s: %s", model_id, exc)
-            self._active_bundle = None
+            return False
 
     def list_models(self) -> dict[str, Any]:
         with self._lock:
@@ -471,19 +653,19 @@ class ActionModelManager:
             active_meta = next((m for m in models if m["id"] == active_id), None)
             return {
                 "activeId": active_id,
+                "activeIds": dict(self._registry["activeIds"]),
                 "activeModel": active_meta,
                 "models": models,
             }
 
     def activate_model(self, model_id: str) -> dict[str, Any]:
         with self._lock:
-            exists = any(m["id"] == model_id for m in self._registry.get("models", []))
-            if not exists:
+            meta = next((m for m in self._registry["models"] if m["id"] == model_id), None)
+            if not meta:
                 raise ValueError("未找到指定的动作模型")
-            self._load_active_checkpoint(model_id)
-            if self._active_bundle is None:
+            if not self._load_active_checkpoint(model_id, meta["modality"]):
                 raise RuntimeError("模型权重文件缺失或损坏，无法激活")
-            self._registry["activeId"] = model_id
+            self._sync_active_ids(model_id)
             self._save_registry()
         return self.list_models()
 
@@ -494,10 +676,16 @@ class ActionModelManager:
             if len(new_models) == len(models):
                 raise ValueError("未找到指定的动作模型")
             self._registry["models"] = new_models
-            if self._registry.get("activeId") == model_id:
-                next_id = new_models[0]["id"] if new_models else None
-                self._registry["activeId"] = next_id
-                self._load_active_checkpoint(next_id)
+            default = self._registry.get("activeId")
+            mode = next(m["modality"] for m in models if m["id"] == model_id)
+            if self._registry["activeIds"].get(mode) == model_id:
+                self._active_bundles.pop(mode, None)
+                for other in new_models:
+                    if other["modality"] == mode and self._load_active_checkpoint(other["id"], mode):
+                        if default == model_id:
+                            default = other["id"]
+                        break
+                self._sync_active_ids(default)
             self._save_registry()
             (self.dir / f"{model_id}.pt").unlink(missing_ok=True)
         return self.list_models()
@@ -524,18 +712,21 @@ class ActionModelManager:
             if self._training_state["status"] == "running":
                 raise RuntimeError("已有训练任务正在进行，请等待当前训练完成")
 
-        rows = self.dataset.load_training_rows(modality)
-        distinct = sorted({r[0] for r in rows})
-        if len(distinct) < 2 or len(rows) < 4:
+        candidates = self.dataset.training_candidates(modality)
+        distinct = {r["label"] for r in candidates}
+        if len(distinct) < 2 or len(candidates) < 4:
             raise ValueError(
-                f"当前「{modality}」模态有效样本不足（已收集 {len(distinct)} 类 / {len(rows)} 条），"
+                f"当前「{MODEL_NAMES[modality]}」有效样本不足（已选 {len(distinct)} 类 / {len(candidates)} 条），"
                 "至少需要 2 类动作、合计 ≥ 4 条样本才可启动训练"
             )
 
-        clean_name = (model_name or "").strip() or f"羽球动作分类器-{time.strftime('%m%d-%H%M')}"
+        clean_name = (model_name or "").strip() or f"{MODEL_NAMES[modality]}-{time.strftime('%m%d-%H%M')}"
         with self._lock:
+            if self._training_state["status"] == "running":
+                raise RuntimeError("已有训练任务正在进行，请等待当前训练完成")
             self._training_state = {
                 "status": "running",
+                "preparing": True,
                 "modelName": clean_name,
                 "modality": modality,
                 "device": "初始化中",
@@ -554,7 +745,7 @@ class ActionModelManager:
 
         self._train_thread = threading.Thread(
             target=self._run_training_job,
-            args=(clean_name, modality, epochs, lr, hidden_dim, rows),
+            args=(clean_name, modality, epochs, lr, hidden_dim, candidates),
             name="action-trainer",
             daemon=True,
         )
@@ -568,15 +759,21 @@ class ActionModelManager:
         epochs: int,
         lr: float,
         hidden_dim: int,
-        rows: list[tuple[str, str, np.ndarray]],
+        candidates: list[dict],
     ):
         started = time.perf_counter()
         try:
             import torch
             import torch.nn as nn
 
+            rows = self.dataset.load_training_rows(modality, candidates)
+            if len({r[0] for r in rows}) < 2 or len(rows) < 4:
+                hint = {"imu": "球拍数据", "pose": "视频中是否有人体入镜及姿态引擎状态",
+                        "fusion": "原视频、人体入镜和 IMU 数据"}[modality]
+                raise ValueError(f"提取后有效样本不足，请检查{hint}")
             device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
             with self._lock:
+                self._training_state["preparing"] = False
                 self._training_state["device"] = "CUDA" if device.type == "cuda" else "CPU"
 
             classes = sorted({r[0] for r in rows})
@@ -701,10 +898,11 @@ class ActionModelManager:
             }
 
             with self._lock:
+                if not self._load_active_checkpoint(model_id, modality):
+                    raise RuntimeError("无法载入新训练的模型")
                 self._registry["models"].insert(0, meta)
-                self._registry["activeId"] = model_id
+                self._sync_active_ids(model_id)
                 self._save_registry()
-                self._load_active_checkpoint(model_id)
                 self._training_state.update({
                     "status": "completed",
                     "progress": 100,
@@ -725,9 +923,13 @@ class ActionModelManager:
         self,
         pose_frames: list[dict[str, Any]],
         imu_samples: list[dict[str, Any]],
+        modality: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
-            bundle = self._active_bundle
+            if modality is None:
+                modality = next((m for m, mid in self._registry["activeIds"].items()
+                                 if mid == self._registry["activeId"]), None)
+            bundle = self._active_bundles.get(modality)
         if bundle is None:
             return {
                 "mode": "no_model",
@@ -736,10 +938,13 @@ class ActionModelManager:
                 "probabilities": [],
             }
 
+        if (modality != "imu" and not pose_frames) or (modality != "pose" and not imu_samples):
+            return {"mode": "missing_input", "ready": False, "modality": modality,
+                    "message": "等待所选模型需要的输入", "probabilities": []}
         import torch
 
         started = time.perf_counter()
-        vec = extract_sequence_features(pose_frames, imu_samples, modality=bundle["modality"])
+        vec = extract_sequence_features(pose_frames, imu_samples, modality=modality)
         normed = (vec - bundle["mean"]) / bundle["std"]
         with torch.no_grad():
             logits = bundle["net"](torch.from_numpy(normed).unsqueeze(0))

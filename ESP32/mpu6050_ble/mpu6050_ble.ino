@@ -14,6 +14,11 @@
 #endif
 
 MPU6050 imu;
+// v2 preserves all six signed readings. Apply a software tare on the host
+// after the user places the racket still. Set to 1 for the legacy firmware.
+static constexpr uint8_t PROTOCOL = 2;
+static_assert(PROTOCOL == 1 || PROTOCOL == 2, "Unsupported racket protocol");
+static constexpr uint32_t SAMPLE_MS = PROTOCOL == 2 ? 10 : 20;
 BLEServer *server;
 BLECharacteristic *dataCharacteristic;
 volatile bool connected = false;
@@ -69,7 +74,19 @@ void setup() {
   sensorReady = imu.testConnection();
   Serial.println(sensorReady ? "MPU6050_OK" : "MPU6050_ERROR");
   if (!sensorReady) return;
-  calibrateGyro();
+  if (PROTOCOL == 2) {
+    imu.setFullScaleAccelRange(MPU6050_ACCEL_FS_16);
+    imu.setFullScaleGyroRange(MPU6050_GYRO_FS_2000);
+    if (imu.getFullScaleAccelRange() != MPU6050_ACCEL_FS_16 ||
+        imu.getFullScaleGyroRange() != MPU6050_GYRO_FS_2000) {
+      sensorReady = false;
+      Serial.println("MPU6050_RANGE_ERROR");
+      return;
+    }
+    Serial.println("IMU v2: 16g, 2000dps, 100Hz; use host tare");
+  } else {
+    calibrateGyro();
+  }
 
   // Fixed site identifier for this physical unit. Use -02, -03 for later units.
   BLEDevice::init("Badminton-IMU-01");
@@ -97,12 +114,12 @@ void loop() {
   wasConnected = connected;
   uint32_t now = millis();
   if ((int32_t)(now - nextSample) < 0) { delay(1); return; }
-  nextSample = now + 20;
+  nextSample = now + SAMPLE_MS;
   if (!connected) return;
 
   int16_t ax, ay, az, gx, gy, gz;
   imu.getMotion6(&ax, &ay, &az, &gx, &gy, &gz);
-  uint8_t packet[20] = {1, 0};
+  uint8_t packet[20] = {PROTOCOL, 0};
   put16(packet + 2, sequence++);
   put32(packet + 4, now);
   gx = (int16_t)(gx - gyroBiasX);

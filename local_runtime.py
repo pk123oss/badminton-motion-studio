@@ -54,20 +54,23 @@ def _platform_alive(port: int) -> bool:
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=1.0) as resp:
             if resp.status == 200:
-                return bool(json.loads(resp.read()).get("ok"))
+                health = json.loads(resp.read())
+                # A pre-upgrade process may still serve the new HTML from disk
+                # but cannot handle the new detection requests.
+                capabilities = health.get("capabilities", {})
+                return bool(health.get("ok") and capabilities.get("rawCapture")
+                            and capabilities.get("browserCapture") and capabilities.get("independentCapture"))
     except Exception:
         return False
     return False
 
 
 def check_port_cli(preferred: int) -> str:
-    if not _port_open(preferred):
-        return f"FREE:{preferred}"
-    if _platform_alive(preferred):
-        return f"ALIVE:{preferred}"
-    for candidate in range(preferred + 1, preferred + 21):
+    for candidate in range(preferred, preferred + 21):
         if not _port_open(candidate):
-            return f"SHIFT:{candidate}"
+            return f"FREE:{candidate}" if candidate == preferred else f"SHIFT:{candidate}"
+        if _platform_alive(candidate):
+            return f"ALIVE:{candidate}"
     return "FULL:0"
 
 

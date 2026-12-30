@@ -62,8 +62,6 @@ class PoseEngine:
         self._load_yolo()
         self._register_mediapipe()
         self._register_rtmlib()
-        if self.backends.get("yolo", {}).get("available"):
-            self._warmup()
 
     def _load_yolo(self):
         if not self.model_path:
@@ -113,20 +111,12 @@ class PoseEngine:
     def _entry(key, name, available, error):
         return {"id": key, "name": name, "available": available, "error": error}
 
-    def _warmup(self):
-        try:
-            import numpy as np
-
-            with self.lock:
-                self.model.predict(
-                    np.zeros((640, 640, 3), dtype=np.uint8),
-                    imgsz=640,
-                    device=self.device,
-                    half=self.half,
-                    verbose=False,
-                )
-        except Exception:
-            pass
+    def release_accelerator(self):
+        with self.lock:
+            if self.model is not None and self.half and self.model.predictor is not None:
+                self.model.to("cpu")
+                self.model.predictor = None
+            self.rtm_models.clear()
 
     def status(self):
         return {
@@ -145,8 +135,6 @@ class PoseEngine:
         if not self.backends[backend]["available"]:
             raise RuntimeError(self.backends[backend]["error"] or "姿态后端不可用")
         self.selected = backend
-        if backend.startswith("rtm_"):
-            self._load_rtm(backend)
         return self.status()
 
     def _load_rtm(self, backend):
@@ -170,7 +158,7 @@ class PoseEngine:
             return False
 
     @staticmethod
-    def _decode_bytes_to_bgr(raw_bytes: bytes):
+    def decode_bytes_to_bgr(raw_bytes: bytes):
         if not raw_bytes or len(raw_bytes) > MAX_IMAGE_BYTES:
             raise ValueError("invalid image: empty or exceeds 10 MB limit")
         try:
@@ -200,7 +188,26 @@ class PoseEngine:
             raise ValueError(f"invalid image: {exc}") from exc
 
     def infer_bytes(self, raw_bytes: bytes, confidence: float, imgsz: int):
-        bgr = self._decode_bytes_to_bgr(raw_bytes)
+        bgr = self.decode_bytes_to_bgr(raw_bytes)
+        return self.infer_bgr(bgr, confidence, imgsz)
+
+    def read_training_video(self, path):
+        """Only called from the training worker, never while recording a sample."""
+        import av
+        import cv2
+
+        rows = []
+        with av.open(str(path)) as movie:
+            for frame in movie.decode(video=0):
+                bgr = frame.to_ndarray(format="bgr24")
+                if frame.width > 640:
+                    bgr = cv2.resize(bgr, (640, round(640 * frame.height / frame.width)))
+                result = self.infer_bgr(bgr, 0.25, 640)
+                if result["points"]:
+                    rows.append({"tMs": round(frame.time * 1000, 3), "firstPerson": result["points"][0]})
+        return rows
+
+    def infer_bgr(self, bgr, confidence: float, imgsz: int):
         height, width = bgr.shape[:2]
         backend = self.selected
         if not self.backends[backend]["available"]:
@@ -286,10 +293,13 @@ class PoseEngine:
         inference_ms = round((time.perf_counter() - started) * 1000, 1)
         people = []
         if result.keypoints is not None:
-            xy = result.keypoints.xy.cpu().tolist()
+            # Ultralytics caches the last xy/conf properties. Only allow the
+            # cached object to retain CPU tensors between analysis sessions.
+            keypoints = result.keypoints.cpu()
+            xy = keypoints.xy.tolist()
             scores = (
-                result.keypoints.conf.cpu().tolist()
-                if result.keypoints.conf is not None
+                keypoints.conf.tolist()
+                if keypoints.conf is not None
                 else [[1.0] * len(COCO_NAMES) for _ in xy]
             )
             for coords, confs in zip(xy, scores):

@@ -70,6 +70,9 @@ class BleBridgeTests(unittest.TestCase):
         bridge._handle_packet(state, raw_after)
         self.assertAlmostEqual(state.sample["gx"], 0.0, places=1)
         self.assertAlmostEqual(state.sample["gy"], 0.0, places=1)
+        original = bridge.list_devices(after=10)["samples"][-1]
+        self.assertEqual(original["deviceId"], "01")
+        self.assertEqual(original["raw"], [0, 0, 16384, 131, -131, 0])
 
         # Clear calibration & reset stats
         bridge.calibrate(reset=True)

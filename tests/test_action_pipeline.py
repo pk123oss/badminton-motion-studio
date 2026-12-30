@@ -1,3 +1,4 @@
+import json
 import tempfile
 import time
 import unittest
@@ -50,6 +51,53 @@ def _mock_imu_samples(accel_g: float, gyro_dps: float):
 
 
 class ActionPipelineTests(unittest.TestCase):
+    def test_independent_training_activation_reload_and_deletion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ds = DatasetStore(root / "dataset")
+            mgr = ActionModelManager(root / "actions", ds)
+            pose = _mock_pose_frames(-30)
+            imu = _mock_imu_samples(3.6, 820)
+            for i in range(3):
+                ds.add_sample("smash", "杀球", _mock_pose_frames(-30 - i), [], 1)
+                ds.add_sample("drop", "吊球", [], _mock_imu_samples(1.1 + i * 0.1, 100), 1)
+            self.assertFalse(any(s["readiness"]["ready"] for s in ds.summary()["trainingByModality"].values()))
+            for i in range(3):
+                ds.add_sample("drop", "吊球", _mock_pose_frames(110 + i), [], 1)
+                ds.add_sample("smash", "杀球", [], _mock_imu_samples(3.6 + i * 0.1, 820), 1)
+            groups = ds.summary()["trainingByModality"]
+            self.assertTrue(groups["imu"]["readiness"]["ready"] and groups["pose"]["readiness"]["ready"])
+            self.assertFalse(groups["fusion"]["readiness"]["ready"])
+            self.assertEqual(ds.load_training_rows("fusion"), [])
+            with self.assertRaises(ValueError):
+                mgr.start_training(modality="fusion")
+            ids = {}
+            for mode in ("pose", "imu"):
+                mgr.start_training(modality=mode, epochs=10, hidden_dim=32)
+                mgr._train_thread.join(timeout=20)
+                st = mgr.training_status()
+                self.assertEqual(st["status"], "completed", st.get("error"))
+                ids[mode] = st["modelId"]
+                self.assertEqual(mgr.list_models()["models"][0]["sampleCount"], 6)
+                self.assertEqual(mgr.list_models()["activeIds"], ids)
+            mgr = ActionModelManager(root / "actions", ds)
+            self.assertEqual(mgr.list_models()["activeIds"], ids)
+            self.assertEqual(mgr.predict(pose, [], "pose")["modelId"], ids["pose"])
+            self.assertEqual(mgr.predict([], imu, "imu")["modelId"], ids["imu"])
+            self.assertEqual(mgr.predict([], imu, "pose")["mode"], "missing_input")
+            self.assertEqual(mgr.predict(pose, [], "imu")["mode"], "missing_input")
+            self.assertEqual(mgr.predict(pose, imu, "fusion")["mode"], "no_model")
+            self.assertEqual(mgr.activate_model(ids["pose"])["activeIds"], ids)
+            self.assertEqual(mgr.predict(pose, [])["modelId"], ids["pose"])
+            mgr.delete_model(ids["pose"])
+            self.assertEqual(mgr.list_models()["activeIds"], {"imu": ids["imu"]})
+            self.assertEqual(mgr.predict([], imu, "imu")["modelId"], ids["imu"])
+            # Loading a registry written before per-model activation remains supported.
+            legacy = json.loads(mgr.registry_path.read_text(encoding="utf-8"))
+            legacy.pop("activeIds")
+            mgr.registry_path.write_text(json.dumps(legacy), encoding="utf-8")
+            self.assertEqual(ActionModelManager(root / "actions", ds).predict([], imu)["modelId"], ids["imu"])
+
     def test_feature_dimensions(self):
         pose = _mock_pose_frames(0.0)
         imu = _mock_imu_samples(2.2, 420.0)
@@ -100,6 +148,7 @@ class ActionPipelineTests(unittest.TestCase):
             pred_smash = mgr.predict(_mock_pose_frames(-32.0), _mock_imu_samples(3.7, 840.0))
             pred_drop = mgr.predict(_mock_pose_frames(112.0), _mock_imu_samples(1.1, 105.0))
             self.assertTrue(pred_smash["ready"])
+            self.assertEqual(mgr.predict([], _mock_imu_samples(3.7, 840.0))["mode"], "missing_input")
             self.assertEqual(pred_smash["predictedLabel"], "smash")
             self.assertEqual(pred_drop["predictedLabel"], "drop")
 

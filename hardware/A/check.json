@@ -1,0 +1,15 @@
+{
+  "drc": [],
+  "fills": 0,
+  "vias": 1,
+  "lines": 27,
+  "gerber_sha256": "3afd8333b3cd4cb33530a476e287a5fb8ae2644d63439088629ccc4b7b924af2",
+  "copper_regions": [
+    0,
+    0
+  ],
+  "cli": "LCEDA Pro pcb_Drc.check(true,false,true)",
+  "snapshot": "Gerber copper raster 60px/mm, drill markers schematic",
+  "net_splits": [],
+  "net_shorts": []
+}

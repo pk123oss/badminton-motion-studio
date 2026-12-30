@@ -166,6 +166,153 @@
     ctx.restore();
   }
 
+  // One independent track per video. Coordinates use the submitted image's
+  // pixels. Mirroring and display scaling happen only when drawing.
+  class ShuttleTrack {
+    constructor(onChange, onError) {
+      this.onChange = onChange;
+      this.onError = onError;
+      this.points = [];
+      this.frame = null;
+      this.pending = null;
+    }
+
+    reset() {
+      this.pending?.controller.abort();
+      this.pending = null;
+      this.points = [];
+      this.frame = null;
+      this.onChange(null);
+    }
+
+    // Prefer detections close to the previous flight path. Prediction is used
+    // only to choose among real detections, never to fill a missed frame.
+    update(data, time) {
+      const { width, height, candidates, inferenceMs, model } = data;
+      if (this.frame && (this.frame.width !== width || this.frame.height !== height ||
+          time <= this.frame.time || time - this.frame.time > 0.35)) {
+        this.points = [];
+      }
+      this.points = this.points.filter(p => time - p.time < 0.65);
+      const last = this.points.at(-1);
+      const prev = this.points.at(-2);
+      const dt = last ? time - last.time : 0;
+      if (dt > 0.22) this.points = [];
+      const scale = Math.hypot(width, height);
+      let point = null, bestScore = -Infinity;
+      for (const candidate of candidates) {
+        let score = candidate.confidence;
+        if (this.points.length) {
+          const jump = Math.hypot(candidate.x - last.x, candidate.y - last.y) / scale;
+          if (jump > Math.min(0.5, 0.14 + dt * 3)) continue;
+          const lead = prev ? Math.min(1.5, dt / (last.time - prev.time)) : 0;
+          const x = last.x + (prev ? (last.x - prev.x) * lead : 0);
+          const y = last.y + (prev ? (last.y - prev.y) * lead : 0);
+          score -= Math.hypot(candidate.x - x, candidate.y - y) / scale;
+        }
+        if (score > bestScore) {
+          point = candidate;
+          bestScore = score;
+        }
+      }
+      if (point) {
+        this.points.push({ ...point, time });
+        if (this.points.length > 30) this.points.shift();
+      }
+      this.frame = { time, width, height, model, inferenceMs, point };
+      this.onChange(this.frame);
+      return this.frame;
+    }
+
+    // Never queue video frames. An explicit pause/step can supersede an older
+    // request, and a slow response cannot resurrect an old track after reset.
+    sample(video, time, confidence, imgsz, capture) {
+      if (this.frame?.time === time) return Promise.resolve(this.frame);
+      if (this.pending?.time === time) return this.pending.promise;
+      this.pending?.controller.abort();
+      const controller = new AbortController();
+      const task = { time, controller };
+      this.pending = task;
+      task.promise = this._detect(video, task, confidence, imgsz, capture);
+      return task.promise;
+    }
+
+    async _detect(video, task, confidence, imgsz, capture) {
+      const timeout = setTimeout(() => task.controller.abort(), 12000);
+      try {
+        const blob = await capture();
+        if (this.pending !== task) return null;
+        if (!blob) throw new Error('无法读取羽毛球识别画面');
+        const query = new URLSearchParams({ confidence, imgsz });
+        const response = await fetch('/api/shuttle/infer-binary?' + query, {
+          method: 'POST', body: blob, signal: task.controller.signal,
+          headers: { 'Content-Type': 'image/jpeg' },
+        });
+        const data = await response.json();
+        if (this.pending !== task) return null;
+        if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : '羽毛球识别请求失败');
+        if (Math.abs(video.currentTime - task.time) > 0.3) {
+          this.reset();
+          return null;
+        }
+        return this.update(data, task.time);
+      } catch (err) {
+        if (this.pending === task) {
+          this.reset();
+          this.onError(err.name === 'AbortError' ? '羽毛球识别超时' : err.message);
+        }
+        return null;
+      } finally {
+        clearTimeout(timeout);
+        if (this.pending === task) this.pending = null;
+      }
+    }
+
+    draw(ctx, width, height, mirror, showTrail) {
+      const frame = this.frame;
+      if (!frame || !width || !height) return;
+      const x = p => (mirror ? 1 - p.x / frame.width : p.x / frame.width) * width;
+      const y = p => p.y * height / frame.height;
+      const unit = Math.max(1, width / 850);
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.shadowColor = 'rgba(0, 20, 24, .9)';
+      ctx.shadowBlur = unit * 2;
+      ctx.strokeStyle = '#ffcc45';
+      if (showTrail) {
+        for (let i = 1; i < this.points.length; i++) {
+          const a = this.points[i - 1], b = this.points[i];
+          if (b.time - a.time > 0.13) continue;
+          const opacity = Math.max(0, 1 - (frame.time - a.time) / 0.65);
+          ctx.globalAlpha = opacity;
+          ctx.lineWidth = unit * (1 + 2 * opacity);
+          ctx.beginPath();
+          ctx.moveTo(x(a), y(a));
+          ctx.lineTo(x(b), y(b));
+          ctx.stroke();
+        }
+      }
+      if (frame.point) {
+        const p = frame.point;
+        const radius = Math.max(12 * unit, 0.7 * Math.max(p.w * width / frame.width, p.h * height / frame.height));
+        ctx.globalAlpha = 1;
+        ctx.lineWidth = unit * 2.4;
+        ctx.beginPath();
+        ctx.arc(x(p), y(p), radius, 0, 2 * Math.PI);
+        ctx.stroke();
+        ctx.strokeStyle = '#fff';
+        ctx.lineWidth = unit * 1.8;
+        for (const [dx, dy] of [[1,0], [-1,0], [0,1], [0,-1]]) {
+          ctx.beginPath();
+          ctx.moveTo(x(p) + dx * radius, y(p) + dy * radius);
+          ctx.lineTo(x(p) + dx * (radius + unit * 5), y(p) + dy * (radius + unit * 5));
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+    }
+  }
+
   class StudioCameraDriver {
     constructor() {
       this.videoEl = null;
@@ -175,15 +322,19 @@
       this.stream = null;
       this.running = false;
       this.busy = false;
+      this.analysisEnabled = true;
       this.devices = [];
 
       // Settings (synced with Vue reactive prefs)
       this.config = {
         deviceId: localStorage.getItem('studio.cam.deviceId') || '',
-        resolution: localStorage.getItem('studio.cam.resolution') || '720p',
+        resolution: localStorage.getItem('studio.cam.resolution') || '480p',
         targetFps: Number(localStorage.getItem('studio.cam.targetFps') || '30'),
         mirror: localStorage.getItem('studio.cam.mirror') !== 'false',
         showSkeleton: localStorage.getItem('studio.cam.skeleton') !== 'false',
+        shuttleEnabled: localStorage.getItem('studio.shuttle.enabled') === 'true',
+        shuttleTrail: localStorage.getItem('studio.shuttle.trail') !== 'false',
+        shuttleConfidence: Number(localStorage.getItem('studio.shuttle.confidence') || '0.18'),
         showAngleHud: localStorage.getItem('studio.cam.angleHud') === 'true',
         smooth: localStorage.getItem('studio.cam.smooth') !== 'false',
         confidence: 0.25,
@@ -205,6 +356,7 @@
       this.smoothedPoints = null;
       this.lastPoseData = null;
       this.lastVideoTime = 0;
+      this.previewCallback = null;
       this.previewFrames = 0;
       this.previewWindow = 0;
       this.inferFrames = 0;
@@ -225,6 +377,12 @@
       this.sessionBuffer = null;
 
       // Callbacks attached by Vue app
+      this.onShuttle = null;
+      this.onShuttleError = null;
+      this.shuttle = new ShuttleTrack(frame => {
+        if (this.running) this.drawCurrentPose(this.lastPoseData);
+        this.onShuttle?.(frame);
+      }, message => this.onShuttleError?.(message));
       this.onDevices = null;
       this.onStatus = null;
       this.onPose = null;
@@ -250,6 +408,22 @@
       if (this.running) this.stop();
     }
 
+    setAnalysisEnabled(enabled) {
+      if (enabled === this.analysisEnabled) return;
+      this.analysisEnabled = enabled;
+      if (!enabled) {
+        clearTimeout(this.requestTimer);
+        this._closePoseWS();
+        this.lastPoseData = null;
+        this.smoothedPoints = null;
+        this.shuttle.reset();
+        this.onStatus?.({ transport: 'idle' });
+      } else if (this.running) {
+        this._openPoseWS();
+        this._scheduleNextInfer();
+      }
+    }
+
     updateConfig(partial) {
       const needStreamRestart =
         this.running &&
@@ -263,6 +437,9 @@
       if (partial.targetFps !== undefined) localStorage.setItem('studio.cam.targetFps', String(this.config.targetFps));
       if (partial.mirror !== undefined) localStorage.setItem('studio.cam.mirror', String(this.config.mirror));
       if (partial.showSkeleton !== undefined) localStorage.setItem('studio.cam.skeleton', String(this.config.showSkeleton));
+      if (partial.shuttleEnabled !== undefined) localStorage.setItem('studio.shuttle.enabled', String(this.config.shuttleEnabled));
+      if (partial.shuttleTrail !== undefined) localStorage.setItem('studio.shuttle.trail', String(this.config.shuttleTrail));
+      if (partial.shuttleConfidence !== undefined) localStorage.setItem('studio.shuttle.confidence', String(this.config.shuttleConfidence));
       if (partial.showAngleHud !== undefined) localStorage.setItem('studio.cam.angleHud', String(this.config.showAngleHud));
       if (partial.smooth !== undefined) {
         localStorage.setItem('studio.cam.smooth', String(this.config.smooth));
@@ -273,11 +450,9 @@
       if (partial.inferCapFps !== undefined) localStorage.setItem('studio.pose.capFps', String(this.config.inferCapFps));
 
       if (partial.confidence !== undefined || partial.imgsz !== undefined) this.sendWsConfig();
-      if (partial.showSkeleton === false && this.overlayCtx && this.overlayEl) {
-        this.overlayCtx.clearRect(0, 0, this.overlayEl.width, this.overlayEl.height);
-      } else if (this.lastPoseData && this.running) {
-        this.drawCurrentPose(this.lastPoseData);
-      }
+      if (partial.shuttleEnabled !== undefined || partial.shuttleConfidence !== undefined || partial.imgsz !== undefined) {
+        this.shuttle.reset();
+      } else if (this.running) this.drawCurrentPose(this.lastPoseData);
       if (needStreamRestart) {
         this.restartStream('摄像头参数已热切换');
       }
@@ -370,7 +545,7 @@
 
     async start() {
       if (this.running || !this.videoEl) return;
-      this.onStatus?.({ starting: true, running: false, hint: '正在请求摄像头权限并建立 WS 通道…' });
+      this.onStatus?.({ starting: true, running: false, hint: '正在请求摄像头权限…' });
       try {
         this.stream = await this._acquireStream();
         this.videoEl.srcObject = this.stream;
@@ -387,17 +562,17 @@
         this.inferFrames = 0;
         this.startedAt = Date.now();
 
-        this._openPoseWS();
+        if (this.analysisEnabled) this._openPoseWS();
         this.onStatus?.({
           starting: false,
           running: true,
           spec,
           resText,
           transport: this.transportMode,
-          hint: '实时推理运行中 · 图像仅在本机处理',
+          hint: window.StudioRemote ? '摄像头已开启 · 采集和推理将向服务器发送画面' : '摄像头已开启 · 图像仅在本机处理',
         });
 
-        requestAnimationFrame((t) => this._previewLoop(t));
+        this._schedulePreview();
         this._scheduleNextInfer(0);
       } catch (err) {
         const msg = describeCameraError(err);
@@ -411,6 +586,8 @@
     async restartStream(reason) {
       if (!this.running) return;
       const old = this.stream;
+      this.lastPoseData = null;
+      this.shuttle.reset();
       try {
         old?.getTracks().forEach((t) => t.stop());
         this.stream = await this._acquireStream();
@@ -429,6 +606,12 @@
     stop() {
       if (this.recording) this.stopRecording(true);
       this.running = false;
+      if (this.previewCallback != null) {
+        if (this.videoEl?.cancelVideoFrameCallback) this.videoEl.cancelVideoFrameCallback(this.previewCallback);
+        else cancelAnimationFrame(this.previewCallback);
+        this.previewCallback = null;
+      }
+      this.shuttle.reset();
       clearTimeout(this.requestTimer);
       this.requestTimer = null;
       this._closePoseWS();
@@ -459,12 +642,14 @@
         const ws = new WebSocket(`${proto}//${location.host}/ws/pose`);
         this.ws = ws;
         ws.onopen = () => {
+          if (this.ws !== ws || !this.analysisEnabled) return;
           this.wsReady = true;
           this.transportMode = 'ws';
           this.sendWsConfig();
           this.onStatus?.({ transport: 'ws' });
         };
         ws.onmessage = (ev) => {
+          if (this.ws !== ws || !this.analysisEnabled) return;
           try {
             const msg = JSON.parse(ev.data);
             if ((msg.type === 'pose' || msg.type === 'error') && this.pendingResolve) {
@@ -476,6 +661,7 @@
           } catch { /* noop */ }
         };
         ws.onclose = () => {
+          if (this.ws !== ws) return;
           if (this.ws === ws) {
             this.ws = null;
             this.wsReady = false;
@@ -501,6 +687,7 @@
       this.wsReady = false;
       this.transportMode = 'idle';
       clearTimeout(this.pendingTimer);
+      this.pendingResolve?.({ type: 'error', detail: '摄像头已停止' });
       this.pendingResolve = null;
       if (this.ws) { try { this.ws.close(); } catch { /* noop */ } this.ws = null; }
     }
@@ -552,13 +739,13 @@
     }
 
     _scheduleNextInfer(delayMs = 0) {
-      if (!this.running) return;
+      if (!this.running || !this.analysisEnabled) return;
       clearTimeout(this.requestTimer);
       this.requestTimer = setTimeout(() => this._inferStep(), delayMs);
     }
 
     async _inferStep() {
-      if (!this.running || this.busy) return;
+      if (!this.running || this.busy || !this.analysisEnabled) return;
       if (!this.videoEl || this.videoEl.readyState < 2 || !this.videoEl.videoWidth) {
         this._scheduleNextInfer(40);
         return;
@@ -567,12 +754,29 @@
       this.lastInferStart = performance.now();
       let ok = false;
       try {
+        const source = this.stream;
+        const time = this.videoEl.currentTime;
+        const session = this.recording ? this.sessionBuffer : null;
+        const elapsedAtCapture = Math.round(this.lastInferStart - this.recordStartedAt);
         const blob = await this._captureBlob();
-        if (!blob || !this.running) return;
+        if (!blob || !this.running || !this.analysisEnabled || source !== this.stream) return;
+        // Share the camera JPEG. A busy shuttle detector skips frames instead of
+        // holding up pose, BLE sampling or the next camera preview.
+        if (this.config.shuttleEnabled && !this.shuttle.pending) {
+          const previous = this.shuttle.frame;
+          this.shuttle.sample(this.videoEl, time, this.config.shuttleConfidence, this.config.imgsz, () => blob)
+            .then(frame => {
+              // The camera clock may restart on a hot swap. Keep the same
+              // monotonic timeline as WebM, pose and IMU throughout recording.
+              if (frame && frame !== previous && session && session === this.sessionBuffer) {
+                session.shuttle.push({ ...frame, tMs: elapsedAtCapture });
+              }
+            });
+        }
         const result = (this.ws && this.ws.readyState === WebSocket.OPEN && this.wsReady)
           ? await this._sendWS(blob)
           : await this._sendHTTP(blob);
-        if (!this.running) return;
+        if (!this.running || !this.analysisEnabled || source !== this.stream) return;
         const elapsed = Math.round(performance.now() - this.lastInferStart);
 
         if (result.type === 'error') {
@@ -603,7 +807,7 @@
         this._pushTelemetry(elapsed, true, (result.points || []).length, inferFps, result.inferenceMs);
         this.onPose?.(smoothed, elapsed, this.transportMode);
       } catch {
-        if (this.running) this._pushTelemetry(0, false, 0, null);
+        if (this.running && this.analysisEnabled) this._pushTelemetry(0, false, 0, null);
       } finally {
         this.busy = false;
         if (this.running) {
@@ -661,19 +865,32 @@
         this.overlayEl.height = vh;
       }
       this.overlayCtx.clearRect(0, 0, vw, vh);
-      if (!this.config.showSkeleton) return;
-      drawBiomechanicalSkeleton(this.overlayCtx, data, vw, vh, {
-        mirror: this.config.mirror,
-        displayThreshold: Number(this.config.display) || 0.2,
-        showAngleHud: this.config.showAngleHud,
-      });
+      this._drawOverlays(this.overlayCtx, vw, vh, data);
     }
 
-    _previewLoop(now) {
+    _drawOverlays(ctx, w, h, data) {
+      if (this.config.showSkeleton) {
+        drawBiomechanicalSkeleton(ctx, data, w, h, {
+          mirror: this.config.mirror,
+          displayThreshold: Number(this.config.display) || 0.2,
+          showAngleHud: this.config.showAngleHud,
+        });
+      }
+      if (this.config.shuttleEnabled) this.shuttle.draw(ctx, w, h, this.config.mirror, this.config.shuttleTrail);
+    }
+
+    _schedulePreview() {
+      // Only count newly presented video frames, not monitor refresh ticks.
+      this.previewCallback = this.videoEl.requestVideoFrameCallback
+        ? this.videoEl.requestVideoFrameCallback((t, meta) => this._previewLoop(t, meta.mediaTime))
+        : requestAnimationFrame(t => this._previewLoop(t, this.videoEl.currentTime));
+    }
+
+    _previewLoop(now, mediaTime) {
       if (!this.running || !this.videoEl) return;
-      if (this.videoEl.currentTime !== this.lastVideoTime) {
+      if (mediaTime !== this.lastVideoTime) {
         this.previewFrames += 1;
-        this.lastVideoTime = this.videoEl.currentTime;
+        this.lastVideoTime = mediaTime;
       }
       if (now - this.previewWindow >= 1000) {
         const previewFps = Math.round((this.previewFrames * 1000) / (now - this.previewWindow));
@@ -682,7 +899,7 @@
         this.previewFrames = 0;
         this.onStats?.({ previewFps, durationSec });
       }
-      requestAnimationFrame((t) => this._previewLoop(t));
+      this._schedulePreview();
     }
 
     _renderComposite(ctx, w, h) {
@@ -693,13 +910,7 @@
       }
       ctx.drawImage(this.videoEl, 0, 0, w, h);
       ctx.restore();
-      if (this.lastPoseData && this.config.showSkeleton) {
-        drawBiomechanicalSkeleton(ctx, this.lastPoseData, w, h, {
-          mirror: this.config.mirror,
-          displayThreshold: Number(this.config.display) || 0.2,
-          showAngleHud: this.config.showAngleHud,
-        });
-      }
+      this._drawOverlays(ctx, w, h, this.lastPoseData);
     }
 
     takeSnapshot() {
@@ -760,6 +971,7 @@
         created: new Date().toISOString(),
         resolution: `${w}x${h}`,
         imuDevice: imuDeviceName,
+        shuttle: [],
         pose: [],
         imu: [],
       };
@@ -815,15 +1027,17 @@
         time: durationSec,
         people: session.pose.reduce((m, p) => Math.max(m, p.people || 0), 0),
         poseFrames: session.pose.length,
+        shuttleFrames: session.shuttle.length,
+        shuttleHits: session.shuttle.filter(frame => frame.point).length,
         imuSamples: session.imu.length,
         imuDevice: session.imuDevice,
         peakAccelG: +maxAccelG.toFixed(2),
         peakGyroDps: Math.round(maxGyroDps),
         inferenceMs: avgInfer,
       };
-      if (session.pose.length || session.imu.length) {
+      if (session.pose.length || session.imu.length || session.shuttle.length) {
         const jsonBlob = new Blob(
-          [JSON.stringify({ summary, pose: session.pose, imu: session.imu }, null, 2)],
+          [JSON.stringify({ summary, pose: session.pose, imu: session.imu, shuttle: session.shuttle }, null, 2)],
           { type: 'application/json' }
         );
         const url = URL.createObjectURL(jsonBlob);
@@ -836,6 +1050,6 @@
     }
   }
 
-  window.StudioVisionUtils = { validKeypoint, computeJointAngle, drawBiomechanicalSkeleton };
+  window.StudioVisionUtils = { validKeypoint, computeJointAngle, drawBiomechanicalSkeleton, ShuttleTrack };
   window.StudioCameraDriver = StudioCameraDriver;
 })();
